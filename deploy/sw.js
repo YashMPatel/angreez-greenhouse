@@ -1,4 +1,4 @@
-const CACHE = 'angreez-erp-v4';
+const CACHE = 'angreez-erp-v5';
 const ASSETS = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {

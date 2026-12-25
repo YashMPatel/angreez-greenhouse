@@ -1333,10 +1333,8 @@ function printMonthlyStatement() {
       </div>
     </div>
   `;
-  window.print();
+  printWithTitle(`Monthly_Stock_Statement_${state.monthlyMonth}`);
 }
-
-// ---------------- 8. A4 6-STICKER PRINTER ----------------
 function buildExpandedStickerSlots() {
   const slots = [];
   for (let i = 1; i < state.startSlot; i++) slots.push(null); // skip used slots
@@ -1488,12 +1486,28 @@ function clearStickerQueue() {
   render();
 }
 
+function safeFileName(s) {
+  return String(s || '').replace(/[^a-zA-Z0-9\-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60);
+}
+
+function printWithTitle(pdfTitle) {
+  const prevTitle = document.title;
+  document.title = safeFileName(pdfTitle) || prevTitle;
+  const restore = () => {
+    document.title = prevTitle;
+    window.removeEventListener('afterprint', restore);
+  };
+  window.addEventListener('afterprint', restore);
+  setTimeout(restore, 30000);
+  window.print();
+}
+
 function printSingleLotNow(lotId) {
   const lot = state.lots.find((l) => l.id === lotId);
   if (!lot) return;
   const page = [lot, null, null, null, null, null];
   document.getElementById('print-area').innerHTML = `<div class="a4-sticker-page">${page.map(renderStickerCard).join('')}</div>`;
-  window.print();
+  printWithTitle(`Sticker_${lot.lot_number}_${lot.item_name}_${state.meta.today}`);
 }
 
 function printA4Stickers() {
@@ -1506,7 +1520,17 @@ function printA4Stickers() {
     pages.push(`<div class="a4-sticker-page">${chunk.map(renderStickerCard).join('')}</div>`);
   }
   document.getElementById('print-area').innerHTML = pages.join('');
-  window.print();
+  let title = `Stickers_A4_${state.meta.today}`;
+  if (state.stickerQueue.length === 1) {
+    const e = state.stickerQueue[0];
+    const s = Math.max(1, Number(e.startNo || 1));
+    const c = Math.max(1, Number(e.copies || 1));
+    const range = c > 1 ? `${s}-to-${s + c - 1}` : `${s}`;
+    title = `Stickers_${e.lot.lot_number}_${e.lot.item_name}_${range}_${state.meta.today}`;
+  } else if (state.stickerQueue.length > 1) {
+    title = `Stickers_A4_${state.stickerQueue.length}Lots_${totalStickerCount()}pcs_${state.meta.today}`;
+  }
+  printWithTitle(title);
 }
 
 // ---------------- 9. SETTINGS, MOBILE URL & BACKUP ----------------
