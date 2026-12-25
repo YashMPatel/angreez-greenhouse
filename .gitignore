@@ -1,0 +1,11 @@
+# Keep local databases & backups private (never commit to GitHub!)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*Backup*.json
+*backup*.json
+__pycache__/
+*.pyc
+.env
+.vscode/

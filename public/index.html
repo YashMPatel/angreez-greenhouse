@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Angreez ERP" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <title>ANGREEZ GREENHOUSE — Stock, Workflow &amp; A4 Sticker ERP</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar no-print">
+      <div class="brand-wrap" onclick="navigate('dashboard')">
+        <div class="brand-badge">AG</div>
+        <div class="brand-text">
+          <strong id="hdr-company">ANGREEZ GREENHOUSE</strong>
+          <small>Stock • FIFO Lots • 5 Workflows • A4 Stickers</small>
+        </div>
+      </div>
+
+      <nav class="desktop-nav" aria-label="Primary Navigation">
+        <button class="nav-btn active" data-tab="dashboard" onclick="navigate('dashboard')">Home</button>
+        <button class="nav-btn" data-tab="inward" onclick="navigate('inward')">+ Inward</button>
+        <button class="nav-btn" data-tab="outward" onclick="navigate('outward')">- Outward</button>
+        <button class="nav-btn" data-tab="workflows" onclick="navigate('workflows')">5 Workflows</button>
+        <button class="nav-btn" data-tab="items" onclick="navigate('items')">Items</button>
+        <button class="nav-btn" data-tab="ledger" onclick="navigate('ledger')">Ledger</button>
+        <button class="nav-btn" data-tab="monthly" onclick="navigate('monthly')">Monthly</button>
+        <button class="nav-btn sticker-cta" data-tab="stickers" onclick="navigate('stickers')">
+          A4 Stickers <span id="nav-sticker-count" class="pill-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="settings" onclick="navigate('settings')">Settings</button>
+        <button class="nav-btn" style="background:#0284c7; color:#fff; font-weight:800;" onclick="openShareInstallModal()">Install / Share</button>
+      </nav>
+    </header>
+
+    <!-- Main Workspace -->
+    <main id="app-main" class="main-content no-print">
+      <div class="loading-box">Loading Angreez Greenhouse ERP...</div>
+    </main>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-nav no-print" aria-label="Mobile Navigation">
+      <button class="mnav-btn active" data-tab="dashboard" onclick="navigate('dashboard')">
+        <span class="micon">🏠</span><span>Home</span>
+      </button>
+      <button class="mnav-btn" data-tab="inward" onclick="navigate('inward')">
+        <span class="micon">➕</span><span>Inward</span>
+      </button>
+      <button class="mnav-btn" data-tab="outward" onclick="navigate('outward')">
+        <span class="micon">📤</span><span>Outward</span>
+      </button>
+      <button class="mnav-btn" data-tab="workflows" onclick="navigate('workflows')">
+        <span class="micon">⚙️</span><span>Flows</span>
+      </button>
+      <button class="mnav-btn" data-tab="stickers" onclick="navigate('stickers')">
+        <span class="micon">🏷️</span><span>Stickers</span>
+        <em id="mnav-sticker-count" class="m-badge hidden">0</em>
+      </button>
+      <button class="mnav-btn" data-tab="more" onclick="openMoreMenu()">
+        <span class="micon">☰</span><span>More</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast no-print hidden"></div>
+
+  <!-- Modal Container -->
+  <div id="modal-root" class="modal-backdrop no-print hidden" onclick="if(event.target===this) closeModal()">
+    <div id="modal-card" class="modal-card"></div>
+  </div>
+
+  <!-- Dedicated Print Area (Only visible when printing A4 Stickers or Monthly Statement) -->
+  <div id="print-area" class="print-only"></div>
+
+  <script src="local_engine.js"></script>
+  <script src="app.js"></script>
+  <script>
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  </script>
+</body>
+</html>

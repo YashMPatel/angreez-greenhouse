@@ -1,0 +1,17 @@
+{
+  "name": "ANGREEZ GREENHOUSE — Stock & Sticker ERP",
+  "short_name": "Angreez ERP",
+  "description": "FIFO Lot-wise Stock, 5 Workflows (Mfg, Jobwork, TD, Fabrication, Assembly) & A4 6-Sticker Printer",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
