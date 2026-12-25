@@ -245,7 +245,7 @@ function barcodeSVG(text) {
 // ---------------- Sticker HTML Builder ----------------
 function renderStickerCard(slot) {
   if (!slot) {
-    return `<div class="lot-sticker empty-slot">EMPTY SLOT (SKIP)</div>`;
+    return `<div class="stk-cell"><div class="lot-sticker empty-slot">EMPTY SLOT (SKIP)</div></div>`;
   }
   const lot = slot.lot ? slot.lot : slot;
   const serialNo = slot.serialNo || 1;
@@ -257,6 +257,7 @@ function renderStickerCard(slot) {
   const company = (state.meta && state.meta.settings.company_name) || 'ANGREEZ GREENHOUSE';
   const isFG = lot.lot_type === 'FG';
   return `
+    <div class="stk-cell">
     <div class="lot-sticker">
       <div class="stk-bar" style="background:${mc.hex}; color:${mc.text};">
         <span>${esc(company)}</span>
@@ -289,6 +290,7 @@ function renderStickerCard(slot) {
         <span class="chk"><span class="chk-box"></span> OPEN</span>
         <span>Rem: ________</span>
       </div>
+    </div>
     </div>
   `;
 }
