@@ -5,11 +5,13 @@ root = pathlib.Path(__file__).resolve().parent
 pub = root / "public"
 html = (pub / "index.html").read_text(encoding="utf-8")
 css = (pub / "styles.css").read_text(encoding="utf-8")
+seed = (pub / "seed_data.js").read_text(encoding="utf-8")
 eng = (pub / "local_engine.js").read_text(encoding="utf-8")
 app = (pub / "app.js").read_text(encoding="utf-8")
 
-# Build self-contained HTML keeping PWA tags (for Netlify / Vercel / HTTPS)
+# Build self-contained HTML keeping PWA tags (for GitHub Pages / Netlify / HTTPS)
 pwa_out = html.replace('<link rel="stylesheet" href="styles.css" />', f"<style>\n{css}\n</style>")
+pwa_out = pwa_out.replace('<script src="seed_data.js"></script>', f"<script>\n{seed}\n</script>")
 pwa_out = pwa_out.replace('<script src="local_engine.js"></script>', f"<script>\n{eng}\n</script>")
 pwa_out = pwa_out.replace('<script src="app.js"></script>', f"<script>\n{app}\n</script>")
 

@@ -1,5 +1,5 @@
 /* =====================================================================
- * ANGREEZ GREENHOUSE — Stock, FIFO Lot, 5 Workflows & A4 Sticker ERP
+ * UMAPATI GREENEQUIP INDIA LLP — Stock, FIFO Lot, 5 Workflows & A4 Sticker ERP
  * 100% Offline • Zero External Dependencies • Mobile & PC Friendly
  * ===================================================================== */
 
@@ -9,18 +9,29 @@ const state = {
   dashboard: null,
   items: [],
   lots: [],
-  activeWorkflow: 'MFG',
-  stickerQueue: [], // [{ lot, copies }]
+  activeWorkflow: 'TD',
+  stickerQueue: [], // [{ lot, copies, startNo }]
   startSlot: 1,     // 1..6 (for reusing half-printed A4 sticker sheets!)
+  useSubSerial: true,
   ledgerOrder: 'desc',
   ledgerFilters: { item_id: '', workflow: '', direction: '', q: '' },
   monthlyMonth: '',
   monthlyRows: [],
-  physicalCounts: {},
+  monthlySearch: '',
+  monthlyWf: '',
+  monthlyCat: '',
+  physicalCounts: {},   // { item_id: string }
+  physicalDirty: {},    // { item_id: true }
+  physicalSaveState: '',
   lastCreatedLot: null,
+  outwardWfFilter: '',
+  outwardCatFilter: '',
+  itemsWfFilter: '',
+  itemsCatFilter: '',
 };
 
-const UNITS = ['Nos', 'Pcs', 'Kg', 'Gm', 'Ton', 'Mtr', 'Ft', 'Ltr', 'Pipe', 'Length', 'Sheet', 'Roll', 'Bag', 'Box', 'Bundle', 'Set', 'Coil', 'Drum', 'Loose'];
+const UNITS = ['Nos', 'Pcs', 'Kg', 'Gm', 'Ton', 'Mtr', 'Ft', 'Ltr', 'Pipe', 'Length', 'Sheet', 'Roll', 'Bag', 'Box', 'Bundle', 'Packet', 'Set', 'Coil', 'Drum', 'Loose'];
+const PACK_UNITS = ['Roll', 'Box', 'Bag', 'Packet', 'Bundle', 'Coil', 'Pipe', 'Length', 'Sheet', 'Drum', 'Crate', 'Set', 'Loose', 'Piece'];
 
 // ---------------- Helpers (Dual-Mode: Live Server OR Offline Standalone Browser) ----------------
 let _useLocalMode = location.protocol === 'file:';
@@ -35,9 +46,11 @@ async function api(url, opts = {}) {
     return window.localApi(url, opts);
   }
   try {
+    const { headers: optHeaders, ...restOpts } = opts;
     const res = await fetch(url, {
-      headers: { 'Content-Type': 'application/json' },
-      ...opts,
+      credentials: 'same-origin',
+      ...restOpts,
+      headers: { 'Content-Type': 'application/json', ...(optHeaders || {}) },
     });
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json') && typeof window.localApi === 'function') {
@@ -60,24 +73,29 @@ function getSavedPublicUrl() {
   if (location.protocol.startsWith('http') && !/^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)) {
     return location.href.split('#')[0];
   }
-  return (localStorage.getItem('angreez_public_url') || '').trim();
+  return (localStorage.getItem('umapati_public_url') || '').trim();
 }
 
 function savePublicUrlAndRefresh() {
   const val = (document.getElementById('share-public-url')?.value || '').trim();
-  localStorage.setItem('angreez_public_url', val);
+  localStorage.setItem('umapati_public_url', val);
   toast(val ? 'Live App URL saved!' : 'Saved URL cleared.');
   openShareInstallModal();
+}
+
+function companyName() {
+  return (state.meta && state.meta.settings && state.meta.settings.company_name) || 'Umapati Greenequip India LLP';
 }
 
 function openShareInstallModal() {
   const liveUrl = getSavedPublicUrl();
   const isLocalFile = !liveUrl;
+  const cname = companyName();
   const msg = liveUrl
-    ? `ANGREEZ GREENHOUSE — Stock, FIFO Lot, 5 Workflows & A4 Sticker ERP:\n${liveUrl}\n\nOpen in Chrome / Safari and tap "Install App / Add to Home Screen".`
-    : `ANGREEZ GREENHOUSE — Stock, FIFO Lot, 5 Workflows & A4 Sticker ERP App.\nPlease open the attached Angreez_Greenhouse_App.html file in Chrome / Safari.`;
+    ? `${cname} — Stock, FIFO Lot, 5 Workflows & A4 Sticker ERP:\n${liveUrl}\n\nOpen in Chrome / Safari and tap "Install App / Add to Home Screen".`
+    : `${cname} — Stock, FIFO Lot, 5 Workflows & A4 Sticker ERP App.\nPlease open the attached HTML file in Chrome / Safari.`;
   const waHref = `https://wa.me/?text=${encodeURIComponent(msg)}`;
-  const mailHref = `mailto:?subject=${encodeURIComponent('ANGREEZ GREENHOUSE — Stock & Sticker Web App')}&body=${encodeURIComponent(msg)}`;
+  const mailHref = `mailto:?subject=${encodeURIComponent(`${cname} — Stock & Sticker Web App`)}&body=${encodeURIComponent(msg)}`;
   const modeNote = _useLocalMode
     ? 'Standalone Browser Mode (Data saved inside this device — use Backup/Restore to sync).'
     : 'Live Server Mode (SQLite DB shared across all devices on this Wi-Fi).';
@@ -88,15 +106,13 @@ function openShareInstallModal() {
     </div>
     ${isLocalFile ? `
       <div class="info-bar" style="background:#fef3c7; border-color:#fcd34d; color:#92400e;">
-        <strong>⚠️ નોંધ:</strong> અત્યારે તમે લોકલ ફાઈલ (<code>file://</code>) પરથી શેર કરી રહ્યા છો. બ્રાઉઝર WhatsApp Web માં ફાઈલ <strong>જાતે attach કરી શકતું નથી</strong> — એટલે:
-        <br/>1️⃣ <strong>ફાઈલ મોકલવા:</strong> WhatsApp ચેટમાં <code>D:\\ANGREEZ_GREENHOUSE\\Angreez_Greenhouse_App.html</code> ફાઈલને જાતે Drag &amp; Drop કરીને મોકલો.
-        <br/>2️⃣ <strong>સીધી લિંક મોકલવા (Recommended):</strong> <code>public</code> ફોલ્ડરને <strong>app.netlify.com/drop</strong> પર upload કરીને મળેલી <code>https://...</code> લિંક નીચે સેવ કરો.
+        <strong>⚠️ નોંધ:</strong> અત્યારે તમે લોકલ ફાઈલ (<code>file://</code>) પરથી શેર કરી રહ્યા છો. બ્રાઉઝર WhatsApp Web માં ફાઈલ જાતે attach કરી શકતું નથી — એટલે Live Public Link નીચે સેવ કરો અથવા <code>Angreez_Greenhouse_App.html</code> જાતે attach કરો.
       </div>
     ` : ''}
     <div style="display:grid; gap:10px;">
-      <label class="field">Live Public App URL (Optional — e.g. Netlify / Vercel Link)
+      <label class="field">Live Public App URL (GitHub Pages / Netlify / HTTPS)
         <div style="display:flex; gap:6px;">
-          <input id="share-public-url" value="${esc(liveUrl)}" placeholder="https://your-app.netlify.app" />
+          <input id="share-public-url" value="${esc(liveUrl)}" placeholder="https://yashmpatel.github.io/angreez-greenhouse/" />
           <button type="button" class="btn btn-secondary btn-sm" onclick="savePublicUrlAndRefresh()">Save</button>
         </div>
       </label>
@@ -109,7 +125,7 @@ function openShareInstallModal() {
       <a class="btn btn-primary" style="padding:12px; text-decoration:none; text-align:center;" href="${mailHref}">
         ✉️ ${liveUrl ? 'Share Live Link via Email' : 'Open Email (Then Attach .html File)'}
       </a>
-      ${liveUrl ? `<button class="btn btn-secondary" style="padding:11px;" onclick="navigator.clipboard?.writeText('${esc(liveUrl)}').then(()=>toast('App link copied!')).catch(()=>prompt('Copy link:','${esc(liveUrl)}'))">🔗 Copy Live App Link</button>` : ''}
+      ${liveUrl ? `<button class="btn btn-secondary" style="padding:11px;" onclick="copyShareUrl()">🔗 Copy Live App Link</button>` : ''}
       <button class="btn btn-secondary" style="padding:11px;" onclick="downloadBackup()">
         💾 Download Stock Data Backup (JSON)
       </button>
@@ -118,6 +134,16 @@ function openShareInstallModal() {
       </div>
     </div>
   `);
+}
+
+function copyShareUrl() {
+  const url = getSavedPublicUrl();
+  if (!url) return;
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(url).then(() => toast('App link copied!')).catch(() => prompt('Copy link:', url));
+  } else {
+    prompt('Copy link:', url);
+  }
 }
 
 async function triggerPwaInstall() {
@@ -139,8 +165,16 @@ function esc(v) {
     .replace(/'/g, '&#39;');
 }
 
+function csvCell(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  let s = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 function fmtQty(n) {
   const num = Number(n || 0);
+  if (!Number.isFinite(num)) return '0';
   if (Number.isInteger(num)) return String(num);
   return num.toFixed(3).replace(/\.?0+$/, '');
 }
@@ -153,21 +187,46 @@ function fmtDate(d) {
   return `${parts[2]}-${months[parseInt(parts[1], 10) - 1] || parts[1]}-${parts[0]}`;
 }
 
+function formatPackBadge(lot) {
+  const pu = (lot.pack_unit || '').trim();
+  const pq = Number(lot.pack_qty_per || 0);
+  const pc = Number(lot.pack_count || 0);
+  const lq = Number(lot.loose_qty || 0);
+  const unit = (lot.unit || '').trim();
+  if (pu && pq > 0) {
+    let txt = `1 ${pu} = ${fmtQty(pq)} ${unit}`;
+    if (pc > 0) {
+      txt += lq > 0 ? ` (${pc} ${pu} + ${fmtQty(lq)} loose)` : ` (${pc} ${pu})`;
+    }
+    return txt;
+  }
+  return lot.packing_info || lot.specs || '—';
+}
+
 function toast(msg, isErr = false) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.className = `toast no-print${isErr ? ' error' : ''}`;
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+  window._toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
 }
 
 function wfMeta(code) {
-  return (state.meta && state.meta.workflows[code]) || { code, label: code, short: code, color: '#0f172a', stages: ['RM', 'FG'] };
+  return (state.meta && state.meta.workflows[code]) || { code, label: code, short: code, color: '#0f172a', desc: '', stages: ['RM', 'FG'] };
 }
 
 function monthColor(dt) {
   const m = String(parseInt(String(dt || '').split('-')[1] || '12', 10));
   return (state.meta && state.meta.month_colors[m]) || { hex: '#0f172a', name: 'Navy', text: '#fff' };
+}
+
+function oldestLotMap() {
+  const map = {};
+  state.lots
+    .filter((l) => l.available_qty > 0 && !l.is_void)
+    .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id)
+    .forEach((l) => { if (!map[l.item_id]) map[l.item_id] = l; });
+  return map;
 }
 
 function totalStickerCount() {
@@ -192,7 +251,7 @@ function addLotToStickerQueue(lot, copies = 1) {
     existing.copies += copies;
     existing.lot = lot;
   } else {
-    state.stickerQueue.push({ lot, copies });
+    state.stickerQueue.push({ lot, copies, startNo: 1 });
   }
   saveStickerQueue();
   updateStickerBadges();
@@ -201,13 +260,13 @@ function addLotToStickerQueue(lot, copies = 1) {
 
 function saveStickerQueue() {
   try {
-    localStorage.setItem('angreez_sticker_queue', JSON.stringify(state.stickerQueue));
+    localStorage.setItem('umapati_sticker_queue_v2', JSON.stringify(state.stickerQueue));
   } catch {}
 }
 
 function loadStickerQueue() {
   try {
-    const raw = localStorage.getItem('angreez_sticker_queue');
+    const raw = localStorage.getItem('umapati_sticker_queue_v2');
     if (raw) state.stickerQueue = JSON.parse(raw) || [];
   } catch {}
   updateStickerBadges();
@@ -237,12 +296,12 @@ function barcodeSVG(text) {
       if (i % 2 === 0) rects.push(`<rect x="${x}" y="0" width="${w}" height="32" fill="#0f172a"/>`);
       x += w;
     }
-    x += 1; // inter-character gap
+    x += 1;
   }
   return `<svg viewBox="0 0 ${x + 2} 32" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">${rects.join('')}</svg>`;
 }
 
-// ---------------- Sticker HTML Builder ----------------
+// ---------------- Sticker HTML Builder (With Clear Per-Pack Qty!) ----------------
 function renderStickerCard(slot) {
   if (!slot) {
     return `<div class="stk-cell"><div class="lot-sticker empty-slot">EMPTY SLOT (SKIP)</div></div>`;
@@ -254,34 +313,44 @@ function renderStickerCard(slot) {
   const displayLotNo = showSerial ? `${lot.lot_number}/${serialNo}` : lot.lot_number;
   const wf = wfMeta(lot.workflow);
   const mc = monthColor(lot.received_date);
-  const company = (state.meta && state.meta.settings.company_name) || 'ANGREEZ GREENHOUSE';
+  const company = companyName();
   const isFG = lot.lot_type === 'FG';
+  const pu = (lot.pack_unit || '').trim();
+  const pq = Number(lot.pack_qty_per || 0);
+  const perPackText = (pu && pq > 0) ? `1 ${pu} = ${fmtQty(pq)} ${lot.unit}` : '';
+  const packDetail = lot.packing_info || lot.specs || '—';
+  const packCount = Number(lot.pack_count || 0);
+  const packPill = (showSerial && pu)
+    ? `${pu} #${serialNo}${packCount > 0 ? `/${packCount}` : (totalCopies > 1 ? `/${slot.endNo || totalCopies}` : '')}`
+    : (showSerial ? `#${serialNo}${totalCopies > 1 ? `/${slot.endNo || totalCopies}` : ''}` : '');
+
   return `
     <div class="stk-cell">
     <div class="lot-sticker">
       <div class="stk-bar" style="background:${mc.hex}; color:${mc.text};">
-        <span>${esc(company)}</span>
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:68%;">${esc(company)}</span>
         <span>${esc(wf.short.toUpperCase())} • ${esc(mc.name.toUpperCase())}</span>
       </div>
       <div class="stk-body">
         <div class="stk-lot-row">
           <span class="stk-lot-no">${esc(displayLotNo)}</span>
           <span style="display:inline-flex; gap:4px; align-items:center;">
-            ${showSerial ? `<span class="stk-pill" style="background:#0f172a; color:#fff; border-color:#0f172a;">#${serialNo}${totalCopies > 1 ? ` / ${slot.endNo || totalCopies}` : ''}</span>` : ''}
+            ${packPill ? `<span class="stk-pill" style="background:#0f172a; color:#fff; border-color:#0f172a;">${esc(packPill)}</span>` : ''}
             <span class="stk-pill" style="border-color:${wf.color}; color:${wf.color};">${isFG ? 'FG READY' : esc(lot.lot_type)}</span>
           </span>
         </div>
         <div class="stk-item">
-          <small>${esc(lot.sku)} · Stage: ${esc(lot.stage)}${lot.is_open ? ' · OPEN/PARTIAL' : ''}</small>
+          <small>${esc(lot.sku)} · Stage: ${esc(lot.stage)}${lot.is_open ? ' · OPEN/CUT' : ''}</small>
           ${esc(lot.item_name)}
         </div>
+        ${perPackText ? `<div style="background:#fef9c3; border:1px solid #facc15; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:900; color:#713f12; text-align:center;">📦 ${esc(perPackText)}</div>` : ''}
         <div class="stk-meta-grid">
-          <div><b>${showSerial ? 'Lot Qty / Balance' : 'Qty / Balance'}</b><span>${fmtQty(lot.available_qty)} ${esc(lot.unit)} ${lot.initial_qty !== lot.available_qty ? `<small>(Init ${fmtQty(lot.initial_qty)})</small>` : ''}</span></div>
-          <div><b>${isFG ? 'Mfg Date' : 'Recv Date'}</b><span>${fmtDate(lot.received_date)}</span></div>
-          <div><b>Packing / Specs</b><span>${esc(lot.packing_info || lot.specs || '—')}</span></div>
+          <div><b>Lot Balance / Total</b><span>${fmtQty(lot.available_qty)} ${esc(lot.unit)} ${lot.initial_qty !== lot.available_qty ? `<small>(Init ${fmtQty(lot.initial_qty)})</small>` : ''}</span></div>
+          <div><b>${isFG ? 'Mfg Date' : 'Stock Date'}</b><span>${fmtDate(lot.received_date)}</span></div>
+          <div><b>Packing / Details</b><span style="font-size:10.5px;">${esc(packDetail)}</span></div>
           <div><b>Rack / Bin</b><span>${esc(lot.rack_location || '—')}</span></div>
-          <div><b>${isFG ? 'Source / Dept' : 'Supplier'}</b><span>${esc(lot.party_name || '—')}</span></div>
-          <div><b>Bill / Challan</b><span>${esc(lot.bill_ref || '—')}</span></div>
+          <div><b>${isFG ? 'Source / Dept' : 'Supplier / Source'}</b><span style="font-size:10.5px;">${esc(lot.party_name || '—')}</span></div>
+          <div><b>Bill / Ref</b><span>${esc(lot.bill_ref || '—')}</span></div>
         </div>
         <div class="stk-barcode">${barcodeSVG(displayLotNo)}</div>
       </div>
@@ -306,12 +375,12 @@ async function loadCore() {
   state.items = items;
   state.lots = lots;
   if (!state.monthlyMonth) state.monthlyMonth = meta.today.slice(0, 7);
-  document.getElementById('hdr-company').textContent = meta.settings.company_name || 'ANGREEZ GREENHOUSE';
-  // Keep sticker queue lot snapshots fresh
+  document.getElementById('hdr-company').textContent = companyName();
+  document.title = `${companyName()} — Stock, Workflow & A4 Sticker ERP`;
   const lotMap = Object.fromEntries(lots.map((l) => [l.id, l]));
   state.stickerQueue = state.stickerQueue
     .map((entry) => ({ lot: lotMap[entry.lot.id] || entry.lot, copies: entry.copies, startNo: entry.startNo || 1 }))
-    .filter((entry) => !!entry.lot);
+    .filter((entry) => !!entry.lot && !entry.lot.is_void);
   updateStickerBadges();
 }
 
@@ -340,7 +409,7 @@ function openMoreMenu() {
       <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('items')">📦 Stock Items &amp; Master</button>
       <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('ledger')">📒 Stock Ledger (Lot Trace)</button>
       <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('monthly')">📅 Monthly Stock &amp; Physical Check</button>
-      <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('settings')">⚙️ Settings, Backup &amp; Wi-Fi URL</button>
+      <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('settings')">⚙️ Settings, PIN Lock &amp; Backup</button>
       <button class="btn btn-primary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); openShareInstallModal()">📲 Install App &amp; Share (WhatsApp / Email)</button>
     </div>
   `);
@@ -388,6 +457,13 @@ async function render() {
     await loadCore();
     const data = await api(`/api/monthly-statement?month=${encodeURIComponent(state.monthlyMonth)}`);
     state.monthlyRows = data.rows || [];
+    state.physicalCounts = {};
+    state.physicalDirty = {};
+    state.monthlyRows.forEach((r) => {
+      if (r.physical_qty !== null && r.physical_qty !== undefined) {
+        state.physicalCounts[r.item_id] = String(r.physical_qty);
+      }
+    });
     main.innerHTML = renderMonthly();
   } else if (state.tab === 'stickers') {
     await loadCore();
@@ -401,9 +477,16 @@ async function render() {
 // ---------------- 1. DASHBOARD ----------------
 function renderDashboard() {
   const d = state.dashboard;
-  const company = state.meta.settings.company_name;
+  const cname = companyName();
   const mc = monthColor(state.meta.today);
   const lan = state.meta.lan_ips && state.meta.lan_ips[0];
+  const lockBanner = (state.meta.mode === 'server' && state.meta.pin_enabled && !state.meta.authenticated) ? `
+    <div class="info-bar" style="background:#fee2e2; border-color:#fca5a5; color:#991b1b; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <span>🔒 <strong>LAN PIN Lock Active:</strong> Unlock to add, edit or dispatch stock.</span>
+      <button class="btn btn-danger btn-sm" onclick="navigate('settings')">Unlock with PIN →</button>
+    </div>
+  ` : '';
+
   const wfCards = Object.values(state.meta.workflows).map((wf) => {
     const info = d.workflow_summary[wf.code] || { total_active_lots: 0, stages: {} };
     const chips = wf.stages.map((st, idx) => {
@@ -417,6 +500,7 @@ function renderDashboard() {
           <strong>${esc(wf.label)} (${esc(wf.code)})</strong>
           <span class="badge" style="background:${wf.color}18; color:${wf.color};">${info.total_active_lots} Active Lots</span>
         </div>
+        <div style="font-size:11.5px; color:#64748b; margin-bottom:6px;">${esc(wf.desc || '')}</div>
         <div class="wf-flow-line">${chips}</div>
       </div>
     `;
@@ -439,11 +523,12 @@ function renderDashboard() {
   `).join(' ');
 
   return `
+    ${lockBanner}
     <section class="hero">
       <div class="hero-top">
         <div>
-          <p class="eyebrow">LOCAL + MOBILE LIVE STOCK ERP</p>
-          <h1>${esc(company)}</h1>
+          <p class="eyebrow">${_useLocalMode ? 'OFFLINE / BROWSER PWA STOCK ERP' : 'LOCAL + MOBILE LIVE STOCK ERP'}</p>
+          <h1>${esc(cname)}</h1>
           <p>
             This Month FIFO Sticker Color:
             <span class="color-dot" style="background:${mc.hex}; border-color:#fff;"></span>
@@ -460,14 +545,14 @@ function renderDashboard() {
         <div class="kpi-card" onclick="navigate('items')"><small>Total Items</small><strong>${d.items_count}</strong><span>Master SKUs</span></div>
         <div class="kpi-card" onclick="navigate('outward')"><small>Active Lots</small><strong>${d.active_lots}</strong><span>FIFO Available</span></div>
         <div class="kpi-card" onclick="navigate('monthly')"><small>This Month Inward</small><strong>+${fmtQty(d.month_inward)}</strong><span>Total Units Added</span></div>
-        <div class="kpi-card" onclick="navigate('monthly')"><small>This Month Outward</small><strong>-${fmtQty(d.month_outward)}</strong><span>Dispatched / Issued</span></div>
-        <div class="kpi-card" onclick="navigate('outward')"><small>Open / Partial Lots</small><strong>${d.open_lots}</strong><span>Opened Bags / Rolls</span></div>
+        <div class="kpi-card" onclick="navigate('monthly')"><small>This Month Outward</small><strong>-${fmtQty(d.month_outward)}</strong><span>Dispatched / Adjusted</span></div>
+        <div class="kpi-card" onclick="navigate('outward')"><small>Open / Cut Lots</small><strong>${d.open_lots}</strong><span>Partial Rolls / Bags</span></div>
       </div>
     </section>
 
     <div class="quick-actions">
       <button class="qa-btn" onclick="navigate('inward')"><span class="qa-ico" style="background:#dcfce7">➕</span> Inward + Lot Sticker</button>
-      <button class="qa-btn" onclick="navigate('outward')"><span class="qa-ico" style="background:#fee2e2">📤</span> FIFO Outward / Dispatch</button>
+      <button class="qa-btn" onclick="navigate('outward')"><span class="qa-ico" style="background:#fee2e2">📤</span> FIFO Outward / Edit Lot</button>
       <button class="qa-btn" onclick="navigate('workflows', {workflow:'ASM'})"><span class="qa-ico" style="background:#ffe4e6">🧩</span> Assembly (RM→FG)</button>
       <button class="qa-btn" onclick="navigate('stickers')"><span class="qa-ico" style="background:#e0f2fe">🏷️</span> A4 6-Sticker Print</button>
       <button class="qa-btn" onclick="navigate('monthly')"><span class="qa-ico" style="background:#fef3c7">📋</span> Physical Stock Check</button>
@@ -479,7 +564,7 @@ function renderDashboard() {
       <div class="card-header">
         <div>
           <h2>5 Work Types → Live Pipeline to ERP</h2>
-          <p>Click any workflow card to move lots across stages, convert to FG, or print lot stickers</p>
+          <p>Use <strong>TD</strong> for direct buy/stock/sell items (nets, bolts, wire, clamps). Use MFG / JOB / FAB / ASM only when converting raw material into a finished product.</p>
         </div>
       </div>
       <div class="wf-grid">${wfCards}</div>
@@ -489,7 +574,7 @@ function renderDashboard() {
       <div class="card-header">
         <div>
           <h3>Recent Stock Movements</h3>
-          <p>Every Inward, Outward &amp; Process step updates this unified ledger</p>
+          <p>Every Inward, Outward, Physical Edit, Void &amp; Process step updates this unified ledger</p>
         </div>
         <button class="btn btn-secondary btn-sm" onclick="navigate('ledger')">Open Full Ledger →</button>
       </div>
@@ -506,11 +591,12 @@ function renderDashboard() {
 // ---------------- 2. INWARD ----------------
 function renderInward() {
   const itemOptions = state.items.map((it) =>
-    `<option value="${it.id}" data-wf="${esc(it.default_workflow)}" data-cat="${esc(it.category)}" data-unit="${esc(it.unit)}" data-rack="${esc(it.rack_default)}" data-specs="${esc(it.specs)}">${esc(it.sku)} — ${esc(it.name)} (${esc(it.unit)})</option>`
+    `<option value="${it.id}" data-wf="${esc(it.default_workflow)}" data-cat="${esc(it.category)}" data-unit="${esc(it.unit)}" data-alt="${esc(it.alt_unit)}" data-factor="${esc(it.alt_factor || 1)}" data-rack="${esc(it.rack_default)}" data-specs="${esc(it.specs)}">${esc(it.sku)} — ${esc(it.name)} (${esc(it.unit)})</option>`
   ).join('');
   const wfOptions = Object.values(state.meta.workflows).map((w) =>
     `<option value="${w.code}">${esc(w.label)} (${w.code})</option>`
   ).join('');
+  const packOpts = `<option value="">— Optional —</option>` + PACK_UNITS.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
   const mc = monthColor(state.meta.today);
   const recentLotBanner = state.lastCreatedLot ? `
     <div class="success-bar" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
@@ -528,7 +614,7 @@ function renderInward() {
       <div class="card-header">
         <div>
           <h2>+ Stock Inward (New FIFO Lot + Sticker)</h2>
-          <p>Auto-assigns Lot Number &amp; Monthly Color Tag (<span class="color-dot" style="background:${mc.hex}"></span> <strong>${esc(mc.name)}</strong>) so lots never mix in the godown</p>
+          <p>Auto-assigns Lot # &amp; Monthly Color Tag (<span class="color-dot" style="background:${mc.hex}"></span> <strong>${esc(mc.name)}</strong>). Fill <strong>Pack Type + Qty per Pack</strong> so every sticker clearly prints e.g. <code>1 Roll = 100 Mtr</code> or <code>1 Box = 5000 Nos</code>!</p>
         </div>
         <button class="btn btn-secondary btn-sm" onclick="openItemModal()">+ New Item Master</button>
       </div>
@@ -544,8 +630,8 @@ function renderInward() {
         </label>
         <label class="field">Lot Category *
           <select id="in-type">
+            <option value="TD">TD (Trading / Direct Stock)</option>
             <option value="RM">RM (Raw Material)</option>
-            <option value="TD">TD (Trading Stock)</option>
             <option value="FG">FG (Finished Goods)</option>
             <option value="WIP">WIP (Work in Progress)</option>
           </select>
@@ -553,14 +639,26 @@ function renderInward() {
         <label class="field">Received / Mfg Date *
           <input id="in-date" type="date" required value="${state.meta.today}" />
         </label>
-        <label class="field">Quantity * <small id="in-unit-hint" class="muted" style="display:inline"></small>
-          <input id="in-qty" type="number" step="0.001" min="0.001" required placeholder="e.g. 500" />
+        <label class="field">Pack Type (Roll / Box / Bag / Pkt)
+          <select id="in-pack-unit" onchange="autoCalcInwardQty()">${packOpts}</select>
         </label>
-        <label class="field">Packing / Bags / Rolls
-          <input id="in-pack" placeholder="e.g. 20 Bags × 25 Kg" />
+        <label class="field">Qty per 1 Pack <small id="in-per-hint" class="muted" style="display:inline"></small>
+          <input id="in-pack-per" type="number" step="0.001" min="0" placeholder="e.g. 100 or 5000" oninput="autoCalcInwardQty()" />
+        </label>
+        <label class="field">Full Packs (Roll/Box/Bag Count)
+          <input id="in-pack-cnt" type="number" step="1" min="0" placeholder="e.g. 10" oninput="autoCalcInwardQty()" />
+        </label>
+        <label class="field">Loose Qty (Extra Cut / Pcs)
+          <input id="in-loose" type="number" step="0.001" min="0" placeholder="e.g. 25" oninput="autoCalcInwardQty()" />
+        </label>
+        <label class="field">Total Inward Qty * <small id="in-unit-hint" class="muted" style="display:inline"></small>
+          <input id="in-qty" type="number" step="0.001" min="0.001" required placeholder="Auto-calculates or type directly" />
+        </label>
+        <label class="field">Sticker Packing Text (Auto if blank)
+          <input id="in-pack" placeholder="e.g. 1 Box = 5000 Nos | 3 Box + 4100 loose" />
         </label>
         <label class="field">Supplier / Source Name
-          <input id="in-party" placeholder="e.g. Patel Steel Traders" />
+          <input id="in-party" placeholder="e.g. Opening Physical Stock / Supplier" />
         </label>
         <label class="field">Bill / Challan #
           <input id="in-bill" placeholder="e.g. INV-1042" />
@@ -569,7 +667,7 @@ function renderInward() {
           <input id="in-rack" placeholder="e.g. A-01" />
         </label>
         <label class="field">Grade / Batch Specs
-          <input id="in-specs" placeholder="e.g. 2mm GI / 75% UV" />
+          <input id="in-specs" placeholder="e.g. 4.2m 100 GSM White" />
         </label>
         <label class="field">Custom Lot No. (Optional)
           <input id="in-lotno" placeholder="Leave blank for Auto Lot #" />
@@ -581,7 +679,7 @@ function renderInward() {
           </select>
         </label>
         <label class="field">Sticker Copies to Queue
-          <input id="in-copies" type="number" min="0" max="30" value="1" />
+          <input id="in-copies" type="number" min="0" max="60" value="1" />
         </label>
         <label class="field">Remarks / Notes
           <input id="in-notes" placeholder="Optional godown note" />
@@ -593,8 +691,8 @@ function renderInward() {
     </div>
 
     <div class="card">
-      <div class="card-header"><h3>Active Lots (Click to Add Sticker)</h3></div>
-      ${renderLotsTable(state.lots.filter((l) => l.available_qty > 0).slice().reverse().slice(0, 20), true)}
+      <div class="card-header"><h3>Active Lots (Click Edit / Sticker)</h3></div>
+      ${renderLotsTable(state.lots.filter((l) => l.available_qty > 0 && !l.is_void).slice().reverse().slice(0, 30), true)}
     </div>
   `;
 }
@@ -603,12 +701,29 @@ function onInwardItemChange() {
   const sel = document.getElementById('in-item');
   const opt = sel.options[sel.selectedIndex];
   if (!opt || !opt.value) return;
-  document.getElementById('in-wf').value = opt.dataset.wf || 'MFG';
-  const cat = opt.dataset.cat || 'RM';
-  document.getElementById('in-type').value = ['RM', 'TD', 'FG', 'WIP'].includes(cat) ? cat : 'RM';
+  document.getElementById('in-wf').value = opt.dataset.wf || 'TD';
+  const cat = opt.dataset.cat || 'TD';
+  document.getElementById('in-type').value = ['RM', 'TD', 'FG', 'WIP'].includes(cat) ? cat : 'TD';
   document.getElementById('in-rack').value = opt.dataset.rack || '';
   document.getElementById('in-specs').value = opt.dataset.specs || '';
-  document.getElementById('in-unit-hint').textContent = `(${opt.dataset.unit || ''})`;
+  const unit = opt.dataset.unit || '';
+  document.getElementById('in-unit-hint').textContent = unit ? `(${unit})` : '';
+  document.getElementById('in-per-hint').textContent = unit ? `(${unit} per pack)` : '';
+  const alt = opt.dataset.alt || '';
+  const fac = Number(opt.dataset.factor || 0);
+  if (alt && PACK_UNITS.includes(alt)) document.getElementById('in-pack-unit').value = alt;
+  if (fac > 1) document.getElementById('in-pack-per').value = String(fac);
+}
+
+function autoCalcInwardQty() {
+  const per = Number(document.getElementById('in-pack-per')?.value || 0);
+  const cnt = Number(document.getElementById('in-pack-cnt')?.value || 0);
+  const loose = Number(document.getElementById('in-loose')?.value || 0);
+  if (per > 0 && (cnt > 0 || loose > 0)) {
+    const total = Math.round(((per * cnt) + loose) * 1000) / 1000;
+    const qtyEl = document.getElementById('in-qty');
+    if (qtyEl && total > 0) qtyEl.value = String(total);
+  }
 }
 
 async function submitInward(e) {
@@ -618,6 +733,10 @@ async function submitInward(e) {
     workflow: document.getElementById('in-wf').value,
     lot_type: document.getElementById('in-type').value,
     received_date: document.getElementById('in-date').value,
+    pack_unit: document.getElementById('in-pack-unit').value,
+    pack_qty_per: Number(document.getElementById('in-pack-per').value || 0),
+    pack_count: Number(document.getElementById('in-pack-cnt').value || 0),
+    loose_qty: Number(document.getElementById('in-loose').value || 0),
     qty: Number(document.getElementById('in-qty').value),
     packing_info: document.getElementById('in-pack').value,
     party_name: document.getElementById('in-party').value,
@@ -640,34 +759,41 @@ async function submitInward(e) {
   }
 }
 
-// ---------------- 3. OUTWARD (FIFO PICKER) ----------------
+// ---------------- 3. OUTWARD (STRICT FIFO PICKER + EDIT LOT) ----------------
 function renderOutward() {
-  const availLots = state.lots.filter((l) => l.available_qty > 0);
-  // Find oldest lot per item for FIFO highlight
-  const oldestByItem = {};
-  availLots.forEach((l) => {
-    if (!oldestByItem[l.item_id]) oldestByItem[l.item_id] = l.id;
-  });
+  const availLots = state.lots.filter((l) => l.available_qty > 0 && !l.is_void);
+  const oldest = oldestLotMap();
+  const wfOpts = Object.values(state.meta.workflows).map((w) => `<option value="${w.code}" ${state.outwardWfFilter === w.code ? 'selected' : ''}>${esc(w.label)}</option>`).join('');
+  const cats = [...new Set(state.items.map((i) => i.category))].sort();
+  const catOpts = cats.map((c) => `<option value="${esc(c)}" ${state.outwardCatFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('');
 
-  const rows = availLots.map((l) => {
-    const isOldest = oldestByItem[l.item_id] === l.id;
+  const filtered = availLots.filter((l) =>
+    (!state.outwardWfFilter || l.workflow === state.outwardWfFilter) &&
+    (!state.outwardCatFilter || l.category === state.outwardCatFilter)
+  );
+
+  const rows = filtered.map((l) => {
+    const isOldest = oldest[l.item_id]?.id === l.id;
     const mc = monthColor(l.received_date);
+    const packStr = formatPackBadge(l);
     return `
       <tr>
         <td>
           <span class="color-dot" style="background:${mc.hex}" title="${esc(mc.name)}"></span>
           <span class="mono">${esc(l.lot_number)}</span>
           ${isOldest ? '<span class="badge b-fifo">OLDEST • FIFO</span>' : ''}
-          ${l.is_open ? '<span class="badge b-open">OPEN</span>' : ''}
+          ${l.is_open ? '<span class="badge b-open">OPEN/CUT</span>' : ''}
         </td>
-        <td><strong>${esc(l.item_name)}</strong><br><small class="muted">${esc(l.sku)} · Rack: ${esc(l.rack_location || '—')}</small></td>
+        <td><strong>${esc(l.item_name)}</strong><br><small class="muted">${esc(l.sku)} · ${esc(l.category)} · Rack: ${esc(l.rack_location || '—')}</small></td>
+        <td><small>${esc(packStr)}</small></td>
         <td><span class="badge" style="background:${wfMeta(l.workflow).color}18; color:${wfMeta(l.workflow).color}">${esc(l.workflow)}</span> · ${esc(l.stage)}</td>
         <td>${fmtDate(l.received_date)}</td>
         <td class="right"><strong>${fmtQty(l.available_qty)} ${esc(l.unit)}</strong><br><small class="muted">of ${fmtQty(l.initial_qty)}</small></td>
         <td>
           <div class="btn-row" style="flex-wrap:nowrap;">
-            <button class="btn btn-danger btn-sm" onclick="openOutwardModal(${l.id})">Dispatch / Issue</button>
-            <button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})">🏷️</button>
+            <button class="btn btn-danger btn-sm" onclick="openOutwardModal(${l.id})">Dispatch</button>
+            <button class="btn btn-secondary btn-sm" onclick="openEditLotModal(${l.id})" title="Edit / Adjust Physical Qty">Edit</button>
+            <button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})" title="Add to A4 Sticker Queue">🏷️</button>
           </div>
         </td>
       </tr>
@@ -678,18 +804,20 @@ function renderOutward() {
     <div class="card">
       <div class="card-header">
         <div>
-          <h2>- FIFO Outward / Dispatch / Issue</h2>
-          <p>Lots are sorted <strong>OLDEST FIRST</strong>. Always dispatch yellow <span class="badge b-fifo">OLDEST • FIFO</span> lots first so old stock clears before new stock.</p>
+          <h2>- FIFO Outward / Dispatch / Edit Physical Lots (${filtered.length})</h2>
+          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). Use <strong>Edit</strong> to adjust physical stock, packing details, or void a wrong lot.</p>
         </div>
         <button class="btn btn-secondary btn-sm" onclick="navigate('inward')">+ New Inward</button>
       </div>
       <div class="filter-bar">
-        <input id="out-search" placeholder="Search Lot, SKU, Item, Rack..." oninput="filterTableRows('out-table', this.value)" />
+        <input id="out-search" placeholder="Search Lot, SKU, Item, Rack, Packing..." oninput="filterTableRows('out-table', this.value)" />
+        <select onchange="state.outwardCatFilter=this.value; render()"><option value="">All Categories</option>${catOpts}</select>
+        <select onchange="state.outwardWfFilter=this.value; render()"><option value="">All Workflows</option>${wfOpts}</select>
       </div>
       <div class="table-wrap">
         <table id="out-table">
-          <thead><tr><th>Lot No. (FIFO Order)</th><th>Item / Rack</th><th>Workflow &amp; Stage</th><th>Date</th><th class="right">Available</th><th>Action</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="6" class="center muted">No available stock lots.</td></tr>'}</tbody>
+          <thead><tr><th>Lot No. (FIFO Order)</th><th>Item / Rack</th><th>Packing / Per Unit</th><th>Workflow &amp; Stage</th><th>Date</th><th class="right">Available</th><th>Action</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="7" class="center muted">No available stock lots.</td></tr>'}</tbody>
         </table>
       </div>
     </div>
@@ -699,6 +827,9 @@ function renderOutward() {
 function openOutwardModal(lotId) {
   const lot = state.lots.find((l) => l.id === lotId);
   if (!lot) return;
+  const oldest = oldestLotMap()[lot.item_id];
+  const needsOverride = oldest && oldest.id !== lot.id;
+
   openModal(`
     <div class="modal-head">
       <div>
@@ -708,7 +839,12 @@ function openOutwardModal(lotId) {
       </div>
       <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
     </div>
-    <form onsubmit="submitOutward(event, ${lot.id})" class="form-grid">
+    ${needsOverride ? `
+      <div class="info-bar" style="background:#fef3c7; border-color:#f59e0b; color:#92400e;">
+        <strong>⚠️ FIFO Alert:</strong> Older lot <code>${esc(oldest.lot_number)}</code> (${fmtDate(oldest.received_date)}, Avail: <strong>${fmtQty(oldest.available_qty)} ${esc(lot.unit)}</strong>) is still in stock. Dispatch the oldest lot first, OR tick <strong>Override FIFO</strong> below with a reason.
+      </div>
+    ` : ''}
+    <form onsubmit="submitOutward(event, ${lot.id}, ${needsOverride ? 'true' : 'false'})" class="form-grid">
       <label class="field">Type *
         <select id="om-dir">
           <option value="OUTWARD">Outward / Customer Dispatch</option>
@@ -732,7 +868,16 @@ function openOutwardModal(lotId) {
       <label class="field">Vehicle / Truck #
         <input id="om-veh" placeholder="e.g. GJ-05-XX-1234" />
       </label>
-      <label class="field full">Remarks (e.g. Gross Weight / Partial Bag Note)
+      ${needsOverride ? `
+        <div class="full" style="background:#fffbeb; border:1px solid #fcd34d; border-radius:9px; padding:10px;">
+          <label style="display:flex; align-items:center; gap:8px; font-weight:800; color:#92400e; cursor:pointer; margin-bottom:6px;">
+            <input id="om-fifo-ov" type="checkbox" style="width:auto;" />
+            Override FIFO (Dispatch this newer lot instead of ${esc(oldest.lot_number)})
+          </label>
+          <input id="om-fifo-reason" placeholder="Required reason (e.g. Customer asked specific roll width / partial cut)" />
+        </div>
+      ` : ''}
+      <label class="field full">Remarks (e.g. Gross Weight / Partial Pack Note)
         <input id="om-rem" placeholder="Optional note" />
       </label>
       <div class="full btn-row" style="justify-content:flex-end;">
@@ -743,24 +888,124 @@ function openOutwardModal(lotId) {
   `);
 }
 
-async function submitOutward(e, lotId) {
+async function submitOutward(e, lotId, needsOverride) {
+  e.preventDefault();
+  const payload = {
+    lot_id: lotId,
+    direction: document.getElementById('om-dir').value,
+    movement_date: document.getElementById('om-date').value,
+    qty: Number(document.getElementById('om-qty').value),
+    party_name: document.getElementById('om-party').value,
+    doc_ref: document.getElementById('om-doc').value,
+    vehicle_no: document.getElementById('om-veh').value,
+    remarks: document.getElementById('om-rem').value,
+  };
+  if (needsOverride) {
+    payload.fifo_override = !!document.getElementById('om-fifo-ov')?.checked;
+    payload.override_reason = (document.getElementById('om-fifo-reason')?.value || '').trim();
+  }
+  try {
+    const updated = await api('/api/outward', { method: 'POST', body: JSON.stringify(payload) });
+    closeModal();
+    toast(`Dispatched from ${updated.lot_number}. Balance: ${fmtQty(updated.available_qty)} ${updated.unit}`);
+    await render();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ---------------- EDIT LOT & VOID LOT MODAL ----------------
+function openEditLotModal(lotId) {
+  const lot = state.lots.find((l) => l.id === lotId);
+  if (!lot) return;
+  const packOpts = `<option value="">— None —</option>` +
+    ([...new Set([lot.pack_unit, ...PACK_UNITS].filter(Boolean))].map((p) => `<option value="${esc(p)}" ${p === lot.pack_unit ? 'selected' : ''}>${esc(p)}</option>`).join(''));
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <small class="muted">${esc(lot.sku)} • ${esc(lot.workflow)} • ${esc(lot.stage)}</small>
+        <h3>Edit Lot: ${esc(lot.lot_number)}</h3>
+        <div class="muted">${esc(lot.item_name)}</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
+    </div>
+    <form onsubmit="submitEditLot(event, ${lot.id})" class="form-grid">
+      <label class="field">Stock Date *<input id="el-date" type="date" required value="${esc(lot.received_date)}" /></label>
+      <label class="field">Physical Qty (${esc(lot.unit)}) <small class="muted" style="display:inline">Current: ${fmtQty(lot.available_qty)}</small>
+        <input id="el-qty" type="number" step="0.001" min="0" required value="${esc(lot.available_qty)}" />
+      </label>
+      <label class="field full">Adjustment Reason (Auto-logged in Ledger if Qty changes)
+        <input id="el-reason" placeholder="e.g. Physical recount on 26-12-2026" />
+      </label>
+      <label class="field">Pack Type<select id="el-pu">${packOpts}</select></label>
+      <label class="field">Qty per 1 Pack (${esc(lot.unit)})<input id="el-pq" type="number" step="0.001" min="0" value="${esc(lot.pack_qty_per || 0)}" /></label>
+      <label class="field">Full Pack Count<input id="el-pc" type="number" step="1" min="0" value="${esc(lot.pack_count || 0)}" /></label>
+      <label class="field">Loose Qty<input id="el-lq" type="number" step="0.001" min="0" value="${esc(lot.loose_qty || 0)}" /></label>
+      <label class="field full">Sticker Packing Text (Leave blank to auto-format from above)
+        <input id="el-pinfo" value="${esc(lot.packing_info || '')}" placeholder="e.g. 1 Roll = 100 Mtr | 4 Roll + 50 loose" />
+      </label>
+      <label class="field">Rack / Bin<input id="el-rack" value="${esc(lot.rack_location || '')}" /></label>
+      <label class="field">QC Status
+        <select id="el-qc">
+          ${['QC_OK', 'PENDING', 'HOLD', 'REJECT'].map((q) => `<option value="${q}" ${lot.qc_status === q ? 'selected' : ''}>${q}</option>`).join('')}
+        </select>
+      </label>
+      <label class="field">Supplier / Source<input id="el-party" value="${esc(lot.party_name || '')}" /></label>
+      <label class="field">Bill / Ref #<input id="el-bill" value="${esc(lot.bill_ref || '')}" /></label>
+      <label class="field full">Specs / Details<input id="el-specs" value="${esc(lot.specs || '')}" /></label>
+      <label class="field full">Notes / Cut Piece Breakdown<textarea id="el-notes" rows="2">${esc(lot.notes || '')}</textarea></label>
+      <label class="field full" style="flex-direction:row; align-items:center; gap:8px;">
+        <input id="el-open" type="checkbox" style="width:auto;" ${lot.is_open ? 'checked' : ''} /> Mark as OPEN / Cut Piece Lot
+      </label>
+      <div class="full btn-row" style="justify-content:space-between; margin-top:6px;">
+        <button type="button" class="btn btn-danger btn-sm" onclick="voidLot(${lot.id}, '${esc(lot.lot_number)}')">Void / Zero Out Lot</button>
+        <div class="btn-row">
+          <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button type="submit" class="btn btn-success">Save Lot Changes</button>
+        </div>
+      </div>
+    </form>
+  `);
+}
+
+async function submitEditLot(e, lotId) {
   e.preventDefault();
   try {
-    const updated = await api('/api/outward', {
-      method: 'POST',
+    const updated = await api(`/api/lots/${lotId}`, {
+      method: 'PUT',
       body: JSON.stringify({
-        lot_id: lotId,
-        direction: document.getElementById('om-dir').value,
-        movement_date: document.getElementById('om-date').value,
-        qty: Number(document.getElementById('om-qty').value),
-        party_name: document.getElementById('om-party').value,
-        doc_ref: document.getElementById('om-doc').value,
-        vehicle_no: document.getElementById('om-veh').value,
-        remarks: document.getElementById('om-rem').value,
+        received_date: document.getElementById('el-date').value,
+        available_qty: Number(document.getElementById('el-qty').value),
+        adjust_reason: document.getElementById('el-reason').value,
+        pack_unit: document.getElementById('el-pu').value,
+        pack_qty_per: Number(document.getElementById('el-pq').value || 0),
+        pack_count: Number(document.getElementById('el-pc').value || 0),
+        loose_qty: Number(document.getElementById('el-lq').value || 0),
+        packing_info: document.getElementById('el-pinfo').value,
+        rack_location: document.getElementById('el-rack').value,
+        qc_status: document.getElementById('el-qc').value,
+        party_name: document.getElementById('el-party').value,
+        bill_ref: document.getElementById('el-bill').value,
+        specs: document.getElementById('el-specs').value,
+        notes: document.getElementById('el-notes').value,
+        is_open: document.getElementById('el-open').checked,
       }),
     });
     closeModal();
-    toast(`Dispatched from ${updated.lot_number}. Balance: ${fmtQty(updated.available_qty)} ${updated.unit}`);
+    toast(`Updated Lot ${updated.lot_number} (Bal: ${fmtQty(updated.available_qty)} ${updated.unit})`);
+    await render();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function voidLot(lotId, lotNo) {
+  const reason = prompt(`Void ${lotNo}? Remaining stock will become 0 while keeping full ledger history.\nEnter reason:`);
+  if (!reason || !reason.trim()) return;
+  try {
+    await api(`/api/lots/${lotId}/void`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) });
+    closeModal();
+    toast(`Voided lot ${lotNo} (history preserved).`);
     await render();
   } catch (err) {
     toast(err.message, true);
@@ -771,7 +1016,7 @@ async function submitOutward(e, lotId) {
 function renderWorkflows(logs) {
   const wfs = Object.values(state.meta.workflows);
   const wf = wfMeta(state.activeWorkflow);
-  const wfLots = state.lots.filter((l) => l.workflow === wf.code && l.available_qty > 0);
+  const wfLots = state.lots.filter((l) => l.workflow === wf.code && l.available_qty > 0 && !l.is_void);
 
   const tabs = wfs.map((w) => {
     const isAct = w.code === wf.code;
@@ -803,13 +1048,14 @@ function renderWorkflows(logs) {
         <td>${fmtDate(l.received_date)}</td>
         <td>
           <div class="btn-row" style="flex-wrap:nowrap;">
-            ${nextStage && nextStage !== 'Dispatched' && nextStage !== 'Outward'
-              ? `<button class="btn btn-primary btn-sm" onclick="openProcessModal(${l.id})">→ ${esc(nextStage)}</button>`
+            ${nextStage && nextStage !== 'Dispatched' && nextStage !== 'Outward' && nextStage !== 'FG'
+              ? `<button class="btn btn-primary btn-sm" onclick="openProcessModal(${l.id})" title="Move same lot to next stage">→ ${esc(nextStage)}</button>`
               : ''}
             ${wf.code !== 'TD' && l.lot_type !== 'FG'
-              ? `<button class="btn btn-success btn-sm" onclick="openConvertFGModal(${l.id})">→ Make FG</button>`
+              ? `<button class="btn btn-success btn-sm" onclick="openConvertFGModal(${l.id})" title="Consume RM + wastage to create a new FG Lot">→ Make FG</button>`
               : ''}
             <button class="btn btn-danger btn-sm" onclick="openOutwardModal(${l.id})">Out</button>
+            <button class="btn btn-secondary btn-sm" onclick="openEditLotModal(${l.id})">Edit</button>
             <button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})">🏷️</button>
           </div>
         </td>
@@ -817,7 +1063,7 @@ function renderWorkflows(logs) {
     `;
   }).join('');
 
-  const logRows = (logs || []).slice(0, 30).map((p) => `
+  const logRows = (logs || []).slice(0, 40).map((p) => `
     <tr>
       <td>${fmtDate(p.log_date)}</td>
       <td class="mono">${esc(p.lot_number)}</td>
@@ -835,7 +1081,7 @@ function renderWorkflows(logs) {
       <div class="card-header">
         <div>
           <h2>${esc(wf.label)} Pipeline (${esc(wf.code)})</h2>
-          <p>${wf.stages.map(esc).join(' → ')} → ERP</p>
+          <p>${esc(wf.desc || '')}<br><small>${wf.stages.map(esc).join(' → ')}</small></p>
         </div>
         <div class="btn-row">
           ${wf.code === 'ASM' ? `<button class="btn btn-success" onclick="openAssemblyModal()">🧩 Assemble Multiple RM → New FG Lot</button>` : ''}
@@ -845,7 +1091,7 @@ function renderWorkflows(logs) {
       <div class="pipeline-strip">${pipeline}</div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Lot No.</th><th>Item</th><th>Current Stage</th><th class="right">Qty</th><th>Date</th><th>Next Step</th></tr></thead>
+          <thead><tr><th>Lot No.</th><th>Item</th><th>Current Stage</th><th class="right">Qty</th><th>Date</th><th>Action</th></tr></thead>
           <tbody>${lotRows || `<tr><td colspan="6" class="center muted">No active lots in ${esc(wf.label)}. Click "+ Inward Lot" to start.</td></tr>`}</tbody>
         </table>
       </div>
@@ -877,7 +1123,7 @@ function openProcessModal(lotId) {
     <form onsubmit="submitProcessMove(event, ${lot.id})" class="form-grid">
       <label class="field">Move To Stage *<select id="pm-to">${stageOpts}</select></label>
       <label class="field">Date *<input id="pm-date" type="date" required value="${state.meta.today}" /></label>
-      <label class="field">Process Loss / Wastage (Optional)<input id="pm-waste" type="number" step="0.001" min="0" max="${lot.available_qty}" value="0" /></label>
+      <label class="field">Process Loss / Wastage (Deducted)<input id="pm-waste" type="number" step="0.001" min="0" max="${lot.available_qty}" value="0" /></label>
       <label class="field">Operator / Jobworker / Workshop<input id="pm-op" placeholder="Name / Machine #" /></label>
       <label class="field">Challan / Jobcard #<input id="pm-doc" placeholder="Optional" /></label>
       <label class="field">Remarks<input id="pm-rem" placeholder="Optional" /></label>
@@ -912,11 +1158,23 @@ async function submitProcessMove(e, lotId) {
   }
 }
 
+function updateConvertFgDeduction(avail, unit) {
+  const used = Number(document.getElementById('fg-in')?.value || 0);
+  const waste = Number(document.getElementById('fg-waste')?.value || 0);
+  const total = Math.round((used + waste) * 1000) / 1000;
+  const el = document.getElementById('fg-total-deduct');
+  if (!el) return;
+  const bad = total > avail + 1e-6;
+  el.style.color = bad ? '#dc2626' : '#065f46';
+  el.textContent = `Total deducted from source lot = ${fmtQty(used)} + ${fmtQty(waste)} = ${fmtQty(total)} ${unit} (Avail: ${fmtQty(avail)} ${unit})${bad ? ' — EXCEEDS STOCK!' : ''}`;
+}
+
 function openConvertFGModal(lotId) {
   const lot = state.lots.find((l) => l.id === lotId);
   if (!lot) return;
   const fgItems = state.items.filter((i) => i.category === 'FG');
   const opts = (fgItems.length ? fgItems : state.items).map((i) => `<option value="${i.id}">${esc(i.sku)} — ${esc(i.name)} (${esc(i.unit)})</option>`).join('');
+  const packOpts = `<option value="">— Optional —</option>` + PACK_UNITS.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
   openModal(`
     <div class="modal-head">
       <div><h3>Convert to Finished Goods (FG) Lot</h3><div class="muted">From: <strong>${esc(lot.lot_number)}</strong> · ${esc(lot.item_name)} (Avail: ${fmtQty(lot.available_qty)} ${esc(lot.unit)})</div></div>
@@ -925,11 +1183,14 @@ function openConvertFGModal(lotId) {
     <form onsubmit="submitConvertFG(event, ${lot.id})" class="form-grid">
       <label class="field">Finished Goods Item *<select id="fg-item" required>${opts}</select></label>
       <label class="field">Production Date *<input id="fg-date" type="date" required value="${state.meta.today}" /></label>
-      <label class="field">RM Qty Consumed * (Max ${fmtQty(lot.available_qty)})<input id="fg-in" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required value="${lot.available_qty}" /></label>
+      <label class="field">RM Qty Used for FG *<input id="fg-in" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required value="${lot.available_qty}" oninput="updateConvertFgDeduction(${lot.available_qty}, '${esc(lot.unit)}')" /></label>
+      <label class="field">Extra Wastage / Scrap Qty<input id="fg-waste" type="number" step="0.001" min="0" max="${lot.available_qty}" value="0" oninput="updateConvertFgDeduction(${lot.available_qty}, '${esc(lot.unit)}')" /></label>
+      <div class="full info-bar" id="fg-total-deduct" style="margin:0; font-weight:800;">Total deducted from source lot = ${fmtQty(lot.available_qty)} + 0 = ${fmtQty(lot.available_qty)} ${esc(lot.unit)} (Avail: ${fmtQty(lot.available_qty)} ${esc(lot.unit)})</div>
       <label class="field">FG Output Qty Produced *<input id="fg-out" type="number" step="0.001" min="0.001" required placeholder="e.g. 20" /></label>
-      <label class="field">Wastage Qty<input id="fg-waste" type="number" step="0.001" min="0" value="0" /></label>
-      <label class="field">Packing / Bundle Info<input id="fg-pack" placeholder="e.g. 20 Nos Ready" /></label>
+      <label class="field">FG Pack Type<select id="fg-pu">${packOpts}</select></label>
+      <label class="field">Qty per 1 FG Pack<input id="fg-pq" type="number" step="0.001" min="0" value="0" /></label>
       <label class="field">Rack / FG Location<input id="fg-rack" placeholder="e.g. FG-01" /></label>
+      <label class="field">Packing / Bundle Info<input id="fg-pack" placeholder="e.g. 20 Nos Ready" /></label>
       <label class="field">Operator / Workshop<input id="fg-op" placeholder="Operator or Machine #" /></label>
       <div class="full btn-row" style="justify-content:flex-end;">
         <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
@@ -952,6 +1213,8 @@ async function submitConvertFG(e, lotId) {
         input_qty: Number(document.getElementById('fg-in').value),
         output_qty: Number(document.getElementById('fg-out').value),
         wastage_qty: Number(document.getElementById('fg-waste').value || 0),
+        pack_unit: document.getElementById('fg-pu').value,
+        pack_qty_per: Number(document.getElementById('fg-pq').value || 0),
         packing_info: document.getElementById('fg-pack').value,
         rack_location: document.getElementById('fg-rack').value,
         operator_or_party: document.getElementById('fg-op').value,
@@ -969,13 +1232,13 @@ async function submitConvertFG(e, lotId) {
 function openAssemblyModal() {
   const fgItems = state.items.filter((i) => i.category === 'FG');
   const fgOpts = (fgItems.length ? fgItems : state.items).map((i) => `<option value="${i.id}">${esc(i.sku)} — ${esc(i.name)} (${esc(i.unit)})</option>`).join('');
-  const availLots = state.lots.filter((l) => l.available_qty > 0);
+  const availLots = state.lots.filter((l) => l.available_qty > 0 && !l.is_void);
   const lotOpts = availLots.map((l) => `<option value="${l.id}">${esc(l.lot_number)} — ${esc(l.item_name)} (Avail ${fmtQty(l.available_qty)} ${esc(l.unit)})</option>`).join('');
   window._asmLotOpts = lotOpts;
 
   openModal(`
     <div class="modal-head">
-      <div><h3>🧩 Assembly: Combine RM / Parts → New FG Lot</h3><div class="muted">Select multiple component lots to build a single traceable FG batch</div></div>
+      <div><h3>🧩 Assembly: Combine RM / Parts → New FG Lot</h3><div class="muted">Duplicate component lots are automatically summed and validated safely before saving.</div></div>
       <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
     </div>
     <form onsubmit="submitAssembly(event)" class="form-grid">
@@ -1042,7 +1305,16 @@ async function submitAssembly(e) {
 
 // ---------------- 5. ITEMS MASTER ----------------
 function renderItems() {
-  const rows = state.items.map((it) => {
+  const cats = [...new Set(state.items.map((i) => i.category))].sort();
+  const catOpts = cats.map((c) => `<option value="${esc(c)}" ${state.itemsCatFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  const wfOpts = Object.values(state.meta.workflows).map((w) => `<option value="${w.code}" ${state.itemsWfFilter === w.code ? 'selected' : ''}>${esc(w.label)}</option>`).join('');
+
+  const filtered = state.items.filter((it) =>
+    (!state.itemsCatFilter || it.category === state.itemsCatFilter) &&
+    (!state.itemsWfFilter || it.default_workflow === state.itemsWfFilter)
+  );
+
+  const rows = filtered.map((it) => {
     const low = it.min_stock > 0 && Number(it.total_stock) <= Number(it.min_stock);
     return `
       <tr>
@@ -1050,13 +1322,13 @@ function renderItems() {
         <td><strong>${esc(it.name)}</strong><br><small class="muted">${it.hsn_code ? `HSN: ${esc(it.hsn_code)} · ` : ''}${esc(it.specs || '')}</small></td>
         <td><span class="badge b-info">${esc(it.category)}</span></td>
         <td><span class="badge" style="background:${wfMeta(it.default_workflow).color}18; color:${wfMeta(it.default_workflow).color}">${esc(it.default_workflow)}</span></td>
-        <td class="right"><strong style="color:${low ? '#dc2626' : '#0f172a'}">${fmtQty(it.total_stock)} ${esc(it.unit)}</strong>${it.alt_unit && it.alt_factor > 0 ? `<br><small class="muted">${(it.total_stock / it.alt_factor).toFixed(1)} ${esc(it.alt_unit)}</small>` : ''}</td>
+        <td class="right"><strong style="color:${low ? '#dc2626' : '#0f172a'}">${fmtQty(it.total_stock)} ${esc(it.unit)}</strong>${it.alt_unit && it.alt_factor > 1 ? `<br><small class="muted">1 ${esc(it.alt_unit)} = ${fmtQty(it.alt_factor)} ${esc(it.unit)} (${(it.total_stock / it.alt_factor).toFixed(1)} ${esc(it.alt_unit)})</small>` : ''}</td>
         <td class="center">${it.active_lots}</td>
         <td>${esc(it.rack_default || '—')}</td>
         <td>
           <div class="btn-row" style="flex-wrap:nowrap;">
             <button class="btn btn-secondary btn-sm" onclick="openItemModal(${it.id})">Edit</button>
-            ${it.active_lots === 0 ? `<button class="btn btn-danger btn-sm" onclick="deleteItem(${it.id})">Del</button>` : ''}
+            ${(it.total_lots ?? it.active_lots) === 0 ? `<button class="btn btn-danger btn-sm" onclick="deleteItem(${it.id})">Del</button>` : ''}
           </div>
         </td>
       </tr>
@@ -1066,11 +1338,13 @@ function renderItems() {
   return `
     <div class="card">
       <div class="card-header">
-        <div><h2>Stock Items &amp; Master (${state.items.length})</h2><p>Manage RM, FG, Trading &amp; Pipe items with Primary + Alternate Units &amp; Default Rack</p></div>
+        <div><h2>Stock Items &amp; Master (${filtered.length} / ${state.items.length})</h2><p>Manage all SKUs with Primary + Pack Unit (e.g. 1 Roll = 100 Mtr, 1 Bag = 50 Kg, 1 Box = 5000 Nos)</p></div>
         <button class="btn btn-success" onclick="openItemModal()">+ New Stock Item</button>
       </div>
       <div class="filter-bar">
         <input placeholder="Search SKU, Name, HSN, Rack..." oninput="filterTableRows('items-table', this.value)" />
+        <select onchange="state.itemsCatFilter=this.value; render()"><option value="">All Categories</option>${catOpts}</select>
+        <select onchange="state.itemsWfFilter=this.value; render()"><option value="">All Workflows</option>${wfOpts}</select>
       </div>
       <div class="table-wrap">
         <table id="items-table">
@@ -1083,7 +1357,7 @@ function renderItems() {
 }
 
 function nextItemSku(cat) {
-  const prefix = { RM: 'RM', FG: 'FG', TD: 'TD', CON: 'CON', PIPE: 'PIPE' }[cat] || 'ITM';
+  const prefix = { RM: 'RM', FG: 'FG', TD: 'TD', CON: 'CON', PIPE: 'PIPE', NET: 'NET', FILM: 'FLM', WIRE: 'WIR', HW: 'HW', ACC: 'ACC', FAST: 'FST' }[cat] || 'ITM';
   const re = new RegExp(`^${prefix}-(\\d+)$`, 'i');
   let max = 0;
   state.items.forEach((it) => {
@@ -1095,13 +1369,14 @@ function nextItemSku(cat) {
 
 function openItemModal(itemId = null) {
   const it = itemId ? state.items.find((x) => x.id === itemId) : null;
-  const cat = it ? it.category : 'RM';
+  const cat = it ? it.category : 'TD';
   const sku = it ? it.sku : nextItemSku(cat);
+  const cats = [...new Set(['TD', 'RM', 'FG', 'CON', 'PIPE', 'NET', 'FILM', 'WIRE', 'HW', 'ACC', 'FAST', cat])];
   const unitOpts = (val) => {
     const list = UNITS.includes(val) || !val ? UNITS : [val, ...UNITS];
     return list.map((u) => `<option value="${esc(u)}" ${u === val ? 'selected' : ''}>${esc(u)}</option>`).join('') + '<option value="__CUSTOM__">+ Custom Unit...</option>';
   };
-  const wfOpts = Object.values(state.meta.workflows).map((w) => `<option value="${w.code}" ${(it?.default_workflow || 'MFG') === w.code ? 'selected' : ''}>${esc(w.label)}</option>`).join('');
+  const wfOpts = Object.values(state.meta.workflows).map((w) => `<option value="${w.code}" ${(it?.default_workflow || 'TD') === w.code ? 'selected' : ''}>${esc(w.label)}</option>`).join('');
 
   openModal(`
     <div class="modal-head">
@@ -1110,24 +1385,24 @@ function openItemModal(itemId = null) {
     </div>
     <form onsubmit="submitItem(event, ${it ? it.id : 'null'})" class="form-grid">
       <label class="field">SKU Code *<input id="it-sku" required value="${esc(sku)}" /></label>
-      <label class="field">Item Name *<input id="it-name" required value="${esc(it?.name || '')}" placeholder="e.g. GI Pipe 40mm" /></label>
+      <label class="field">Item Name *<input id="it-name" required value="${esc(it?.name || '')}" placeholder="e.g. Shade Net 4.2m White 100 GSM" /></label>
       <label class="field">Category *
-        <select id="it-cat" onchange="const sk=document.getElementById('it-sku'); if(!${!!it} || /^(RM|FG|TD|CON|PIPE|ITM)-\\d+$/i.test(sk.value)) sk.value=nextItemSku(this.value);">
-          ${['RM', 'FG', 'TD', 'CON', 'PIPE'].map((c) => `<option value="${c}" ${cat === c ? 'selected' : ''}>${c}</option>`).join('')}
+        <select id="it-cat" onchange="const sk=document.getElementById('it-sku'); if(!${!!it} || /^[A-Z]+-\\d+$/i.test(sk.value)) sk.value=nextItemSku(this.value);">
+          ${cats.map((c) => `<option value="${esc(c)}" ${cat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
         </select>
       </label>
       <label class="field">Default Work Type *<select id="it-wf">${wfOpts}</select></label>
       <label class="field">Primary Unit *
         <select id="it-unit" onchange="handleCustomUnit(this)">${unitOpts(it?.unit || 'Nos')}</select>
       </label>
-      <label class="field">Alternate Unit (Optional)
+      <label class="field">Pack / Alt Unit (Optional)
         <select id="it-alt" onchange="handleCustomUnit(this)"><option value="">None</option>${unitOpts(it?.alt_unit || '')}</select>
       </label>
-      <label class="field">Alt Factor (1 Alt = ? Primary)<input id="it-factor" type="number" step="0.001" min="0.001" value="${esc(it?.alt_factor ?? 1)}" /></label>
-      <label class="field">HSN Code<input id="it-hsn" value="${esc(it?.hsn_code || '')}" placeholder="e.g. 7306" /></label>
+      <label class="field">Qty per 1 Pack (1 Alt = ? Primary)<input id="it-factor" type="number" step="0.001" min="0.001" value="${esc(it?.alt_factor ?? 1)}" /></label>
+      <label class="field">HSN Code<input id="it-hsn" value="${esc(it?.hsn_code || '')}" placeholder="e.g. 7318" /></label>
       <label class="field">Default Rack / Bin<input id="it-rack" value="${esc(it?.rack_default || '')}" placeholder="e.g. A-01" /></label>
       <label class="field">Low Stock Alert Level<input id="it-min" type="number" step="0.001" min="0" value="${esc(it?.min_stock ?? 0)}" /></label>
-      <label class="field full">Specs / Grade / Size<input id="it-specs" value="${esc(it?.specs || '')}" placeholder="e.g. 2mm Galvanized, 6m Length" /></label>
+      <label class="field full">Specs / Grade / Size<input id="it-specs" value="${esc(it?.specs || '')}" placeholder="e.g. 4.2m × 100m, UV Stabilized" /></label>
       <div class="full btn-row" style="justify-content:flex-end;">
         <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button type="submit" class="btn btn-success">${it ? 'Update Item' : 'Save Item'}</button>
@@ -1204,14 +1479,14 @@ function renderLedger(moves) {
       <td class="right" style="color:#059669; font-weight:700">${m.qty_in > 0 ? '+' + fmtQty(m.qty_in) : '—'}</td>
       <td class="right" style="color:#dc2626; font-weight:700">${m.qty_out > 0 ? '-' + fmtQty(m.qty_out) : '—'}</td>
       <td class="right"><strong>${fmtQty(m.running_balance)} ${esc(m.unit)}</strong></td>
-      <td><small>${esc(m.party_or_operator || '—')}${m.doc_ref ? `<br>Ref: ${esc(m.doc_ref)}` : ''}</small></td>
+      <td><small>${esc(m.party_or_operator || '—')}${m.doc_ref ? `<br>Ref: ${esc(m.doc_ref)}` : ''}${m.remarks ? `<br>${esc(m.remarks)}` : ''}</small></td>
     </tr>
   `).join('');
 
   return `
     <div class="card">
       <div class="card-header">
-        <div><h2>Stock Ledger (Lot-Wise Running Balance)</h2><p>Click "Date" button to reverse order (Newest ↔ Oldest)</p></div>
+        <div><h2>Stock Ledger (Lot-Wise Running Balance)</h2><p>Click "Date" button to reverse order (Newest ↔ Oldest). All edits &amp; voids are logged safely.</p></div>
         <div class="btn-row">
           <button class="btn btn-secondary btn-sm" onclick="state.ledgerOrder = state.ledgerOrder==='desc'?'asc':'desc'; render()">Date: ${state.ledgerOrder === 'desc' ? 'Newest First ↓' : 'Oldest First ↑'}</button>
           <button class="btn btn-success btn-sm" onclick="exportLedgerCSV()">Download CSV</button>
@@ -1222,13 +1497,13 @@ function renderLedger(moves) {
         <select onchange="state.ledgerFilters.workflow=this.value; render()"><option value="">All 5 Workflows</option>${wfOpts}</select>
         <select onchange="state.ledgerFilters.direction=this.value; render()">
           <option value="">All Types</option>
-          ${['INWARD', 'OUTWARD', 'ISSUE', 'STAGE_MOVE', 'PROCESS_IN', 'PROCESS_OUT', 'SCRAP'].map((t) => `<option value="${t}" ${state.ledgerFilters.direction === t ? 'selected' : ''}>${t}</option>`).join('')}
+          ${['INWARD', 'OUTWARD', 'ISSUE', 'STAGE_MOVE', 'PROCESS_IN', 'PROCESS_OUT', 'ADJUSTMENT', 'SCRAP'].map((t) => `<option value="${t}" ${state.ledgerFilters.direction === t ? 'selected' : ''}>${t}</option>`).join('')}
         </select>
         <input placeholder="Search text..." oninput="filterTableRows('ledger-table', this.value)" />
       </div>
       <div class="table-wrap">
         <table id="ledger-table">
-          <thead><tr><th>Date</th><th>Lot No.</th><th>Item</th><th>Flow</th><th>Movement</th><th class="right">In (+)</th><th class="right">Out (-)</th><th class="right">Lot Bal.</th><th>Party / Ref</th></tr></thead>
+          <thead><tr><th>Date</th><th>Lot No.</th><th>Item</th><th>Flow</th><th>Movement</th><th class="right">In (+)</th><th class="right">Out (-)</th><th class="right">Lot Bal.</th><th>Party / Ref / Remarks</th></tr></thead>
           <tbody>${rows || '<tr><td colspan="9" class="center muted">No ledger entries found.</td></tr>'}</tbody>
         </table>
       </div>
@@ -1239,16 +1514,25 @@ function renderLedger(moves) {
 function exportLedgerCSV() {
   const rows = window._lastLedgerRows || [];
   const csv = [
-    ['Date', 'Lot No', 'SKU', 'Item', 'Workflow', 'Direction', 'From Stage', 'To Stage', 'Qty In', 'Qty Out', 'Running Balance', 'Unit', 'Party/Operator', 'Doc Ref', 'Remarks'].join(','),
-    ...rows.map((r) => [r.movement_date, r.lot_number, r.sku, r.item_name, r.workflow, r.direction, r.stage_from, r.stage_to, r.qty_in, r.qty_out, r.running_balance, r.unit, r.party_or_operator, r.doc_ref, r.remarks]
-      .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')),
+    ['Date', 'Lot No', 'SKU', 'Item', 'Workflow', 'Direction', 'From Stage', 'To Stage', 'Qty In', 'Qty Out', 'Running Balance', 'Unit', 'Party/Operator', 'Doc Ref', 'Remarks'].map(csvCell).join(','),
+    ...rows.map((r) => [r.movement_date, r.lot_number, r.sku, r.item_name, r.workflow, r.direction, r.stage_from, r.stage_to, Number(r.qty_in || 0), Number(r.qty_out || 0), Number(r.running_balance || 0), r.unit, r.party_or_operator, r.doc_ref, r.remarks]
+      .map(csvCell).join(',')),
   ].join('\n');
-  downloadBlob(csv, `Angreez_Stock_Ledger_${state.meta.today}.csv`, 'text/csv');
+  downloadBlob(csv, `Umapati_Stock_Ledger_${state.meta.today}.csv`, 'text/csv;charset=utf-8');
 }
 
-// ---------------- 7. MONTHLY STOCK & PHYSICAL CHECK ----------------
+// ---------------- 7. MONTHLY STOCK & PERSISTED PHYSICAL CHECK ----------------
 function renderMonthly() {
-  const rows = state.monthlyRows.map((r) => {
+  const cats = [...new Set(state.monthlyRows.map((r) => r.category))].sort();
+  const catOpts = cats.map((c) => `<option value="${esc(c)}" ${state.monthlyCat === c ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  const wfOpts = Object.values(state.meta.workflows).map((w) => `<option value="${w.code}" ${state.monthlyWf === w.code ? 'selected' : ''}>${esc(w.label)}</option>`).join('');
+  const filtered = state.monthlyRows.filter((r) =>
+    (!state.monthlyCat || r.category === state.monthlyCat) &&
+    (!state.monthlyWf || r.workflow === state.monthlyWf)
+  );
+  const counted = state.monthlyRows.filter((r) => (state.physicalCounts[r.item_id] ?? '') !== '').length;
+
+  const rows = filtered.map((r) => {
     const pv = state.physicalCounts[r.item_id] ?? '';
     const variance = pv !== '' ? Number(pv) - Number(r.closing) : null;
     return `
@@ -1260,8 +1544,8 @@ function renderMonthly() {
         <td class="right" style="color:#059669; font-weight:700">+${fmtQty(r.inward)}</td>
         <td class="right" style="color:#dc2626; font-weight:700">-${fmtQty(r.outward)}</td>
         <td class="right"><strong>${fmtQty(r.closing)}</strong></td>
-        <td class="right"><input type="number" step="0.001" placeholder="Count" value="${esc(pv)}" style="width:92px; text-align:right; padding:5px 7px;" oninput="updatePhysCount(${r.item_id}, ${r.closing}, this.value)" /></td>
-        <td class="right" id="var-${r.item_id}" style="font-weight:800; color:${variance === null ? '#64748b' : variance === 0 ? '#059669' : '#dc2626'}">${variance === null ? '—' : (variance > 0 ? '+' + fmtQty(variance) : fmtQty(variance))}</td>
+        <td class="right"><input type="number" step="0.001" min="0" placeholder="Count" value="${esc(pv)}" style="width:94px; text-align:right; padding:5px 7px;" oninput="updatePhysCount(${r.item_id}, ${r.closing}, this.value)" /></td>
+        <td class="right" id="var-${r.item_id}" style="font-weight:800; color:${variance === null ? '#64748b' : Math.abs(variance) < 1e-6 ? '#059669' : '#dc2626'}">${variance === null ? '—' : (variance > 0 ? '+' + fmtQty(variance) : fmtQty(variance))}</td>
       </tr>
     `;
   }).join('');
@@ -1271,16 +1555,22 @@ function renderMonthly() {
       <div class="card-header">
         <div>
           <h2>Monthly Stock Statement &amp; Physical Verification</h2>
-          <p>Opening (Last Month) + Inward (+) − Outward (−) = Book Closing · Enter physical count to see Variance</p>
+          <p>Opening + Inward (+) − Outward (−) = Book Closing · Physical counts are <strong>saved permanently</strong> per month (${counted}/${state.monthlyRows.length} entered) <span id="pc-save-status" style="color:#059669; font-weight:700;">${esc(state.physicalSaveState)}</span></p>
         </div>
         <div class="btn-row">
           <input type="month" value="${esc(state.monthlyMonth)}" style="width:auto;" onchange="state.monthlyMonth=this.value; render()" />
+          <button class="btn btn-success btn-sm" onclick="saveAllPhysicalCounts()">💾 Save Counts</button>
           <button class="btn btn-secondary btn-sm" onclick="exportMonthlyCSV()">Download CSV</button>
           <button class="btn btn-primary btn-sm" onclick="printMonthlyStatement()">🖨️ Print A4 Sheet</button>
         </div>
       </div>
+      <div class="filter-bar">
+        <input placeholder="Search SKU, Item, Rack..." oninput="filterTableRows('monthly-table', this.value)" />
+        <select onchange="state.monthlyCat=this.value; render()"><option value="">All Categories</option>${catOpts}</select>
+        <select onchange="state.monthlyWf=this.value; render()"><option value="">All Workflows</option>${wfOpts}</select>
+      </div>
       <div class="table-wrap">
-        <table>
+        <table id="monthly-table">
           <thead><tr><th>SKU</th><th>Item</th><th class="center">Unit</th><th class="right">Opening</th><th class="right">Inward (+)</th><th class="right">Outward (-)</th><th class="right">Book Closing</th><th class="right">Physical</th><th class="right">Variance</th></tr></thead>
           <tbody>${rows || '<tr><td colspan="9" class="center muted">No items.</td></tr>'}</tbody>
         </table>
@@ -1289,39 +1579,75 @@ function renderMonthly() {
   `;
 }
 
+let _pcSaveTimer = null;
 function updatePhysCount(itemId, closing, val) {
   state.physicalCounts[itemId] = val;
+  state.physicalDirty[itemId] = true;
   const cell = document.getElementById(`var-${itemId}`);
-  if (!cell) return;
-  if (val === '') { cell.textContent = '—'; cell.style.color = '#64748b'; return; }
-  const v = Number(val) - Number(closing);
-  cell.textContent = v > 0 ? '+' + fmtQty(v) : fmtQty(v);
-  cell.style.color = v === 0 ? '#059669' : '#dc2626';
+  if (cell) {
+    if (val === '') { cell.textContent = '—'; cell.style.color = '#64748b'; }
+    else {
+      const v = Number(val) - Number(closing);
+      cell.textContent = v > 0 ? '+' + fmtQty(v) : fmtQty(v);
+      cell.style.color = Math.abs(v) < 1e-6 ? '#059669' : '#dc2626';
+    }
+  }
+  const st = document.getElementById('pc-save-status');
+  if (st) st.textContent = '• Saving...';
+  clearTimeout(_pcSaveTimer);
+  _pcSaveTimer = setTimeout(() => saveAllPhysicalCounts(true), 700);
+}
+
+async function saveAllPhysicalCounts(silent = false) {
+  const dirtyIds = Object.keys(state.physicalDirty);
+  if (!dirtyIds.length) {
+    if (!silent) toast('All physical counts are already saved.');
+    return;
+  }
+  const counts = dirtyIds.map((id) => ({
+    item_id: Number(id),
+    physical_qty: state.physicalCounts[id] === '' ? null : Number(state.physicalCounts[id]),
+  }));
+  try {
+    await api('/api/physical-counts', {
+      method: 'POST',
+      body: JSON.stringify({ month: state.monthlyMonth, counts }),
+    });
+    state.physicalDirty = {};
+    state.physicalSaveState = '• Saved';
+    const st = document.getElementById('pc-save-status');
+    if (st) st.textContent = '• Saved ✓';
+    if (!silent) toast(`Saved ${counts.length} physical count(s) for ${state.monthlyMonth}!`);
+  } catch (err) {
+    const st = document.getElementById('pc-save-status');
+    if (st) { st.textContent = '• Save failed'; st.style.color = '#dc2626'; }
+    toast(err.message, true);
+  }
 }
 
 function exportMonthlyCSV() {
   const csv = [
-    ['SKU', 'Item Name', 'Category', 'Workflow', 'Unit', 'Opening', 'Inward (+)', 'Outward (-)', 'Book Closing', 'Physical Stock', 'Variance'].join(','),
+    ['SKU', 'Item Name', 'Category', 'Workflow', 'Unit', 'Opening', 'Inward (+)', 'Outward (-)', 'Book Closing', 'Physical Stock', 'Variance'].map(csvCell).join(','),
     ...state.monthlyRows.map((r) => {
       const pv = state.physicalCounts[r.item_id] ?? '';
-      const vr = pv !== '' ? (Number(pv) - Number(r.closing)).toFixed(3) : '';
-      return [r.sku, r.name, r.category, r.workflow, r.unit, r.opening, r.inward, r.outward, r.closing, pv, vr]
-        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',');
+      const vr = pv !== '' ? Number((Number(pv) - Number(r.closing)).toFixed(3)) : '';
+      return [r.sku, r.name, r.category, r.workflow, r.unit, Number(r.opening || 0), Number(r.inward || 0), Number(r.outward || 0), Number(r.closing || 0), pv !== '' ? Number(pv) : '', vr]
+        .map(csvCell).join(',');
     }),
   ].join('\n');
-  downloadBlob(csv, `Angreez_Monthly_Stock_${state.monthlyMonth}.csv`, 'text/csv');
+  downloadBlob(csv, `Umapati_Monthly_Stock_${state.monthlyMonth}.csv`, 'text/csv;charset=utf-8');
 }
 
 function printMonthlyStatement() {
-  const company = state.meta.settings.company_name;
+  const cname = companyName();
   const rows = state.monthlyRows.map((r, i) => {
     const pv = state.physicalCounts[r.item_id] ?? '';
     const vr = pv !== '' ? (Number(pv) - Number(r.closing)) : null;
-    return `<tr><td class="center">${i + 1}</td><td class="mono">${esc(r.sku)}</td><td><strong>${esc(r.name)}</strong></td><td class="center">${esc(r.unit)}</td><td class="right">${fmtQty(r.opening)}</td><td class="right">+${fmtQty(r.inward)}</td><td class="right">-${fmtQty(r.outward)}</td><td class="right"><strong>${fmtQty(r.closing)}</strong></td><td class="right">${esc(pv) || '&nbsp;'}</td><td class="right">${vr !== null ? fmtQty(vr) : '&nbsp;'}</td></tr>`;
+    return `<tr><td class="center">${i + 1}</td><td class="mono">${esc(r.sku)}</td><td><strong>${esc(r.name)}</strong></td><td class="center">${esc(r.unit)}</td><td class="right">${fmtQty(r.opening)}</td><td class="right">+${fmtQty(r.inward)}</td><td class="right">-${fmtQty(r.outward)}</td><td class="right"><strong>${fmtQty(r.closing)}</strong></td><td class="right">${pv !== '' ? esc(pv) : '&nbsp;'}</td><td class="right">${vr !== null ? fmtQty(vr) : '&nbsp;'}</td></tr>`;
   }).join('');
   document.getElementById('print-area').innerHTML = `
     <div class="stmt-print">
-      <h2>${esc(company)} — Monthly Stock &amp; Physical Verification Sheet</h2>
+      <h2>${esc(cname)} — Monthly Stock &amp; Physical Verification Sheet</h2>
       <div>Month: <strong>${esc(state.monthlyMonth)}</strong> &nbsp;|&nbsp; Printed: ${new Date().toLocaleString()}</div>
       <table>
         <thead><tr><th>#</th><th>SKU</th><th>Item Name</th><th>Unit</th><th class="right">Opening</th><th class="right">Inward (+)</th><th class="right">Outward (-)</th><th class="right">Book Closing</th><th class="right" style="min-width:75px">Physical</th><th class="right" style="min-width:65px">Variance</th></tr></thead>
@@ -1335,9 +1661,11 @@ function printMonthlyStatement() {
   `;
   printWithTitle(`Monthly_Stock_Statement_${state.monthlyMonth}`);
 }
+
+// ---------------- 8. A4 6-STICKER PRINTER ----------------
 function buildExpandedStickerSlots() {
   const slots = [];
-  for (let i = 1; i < state.startSlot; i++) slots.push(null); // skip used slots
+  for (let i = 1; i < state.startSlot; i++) slots.push(null);
   state.stickerQueue.forEach((entry) => {
     const copies = Math.max(1, Number(entry.copies || 1));
     const startNo = Math.max(1, Number(entry.startNo || 1));
@@ -1371,7 +1699,7 @@ function renderStickers() {
     return `
     <tr>
       <td><span class="color-dot" style="background:${monthColor(entry.lot.received_date).hex}"></span> <span class="mono">${esc(entry.lot.lot_number)}</span> <small class="badge b-info">${esc(rangeLabel)}</small></td>
-      <td><strong>${esc(entry.lot.item_name)}</strong> (${fmtQty(entry.lot.available_qty)} ${esc(entry.lot.unit)})</td>
+      <td><strong>${esc(entry.lot.item_name)}</strong><br><small class="muted">${esc(formatPackBadge(entry.lot))}</small></td>
       <td class="center">
         <input type="number" min="1" max="999" value="${startNo}" style="width:64px; text-align:center; padding:4px 6px;" onchange="changeStickerStartNo(${idx}, this.value)" title="Starting piece number (e.g. 1 or 7)" />
       </td>
@@ -1387,14 +1715,14 @@ function renderStickers() {
   `;
   }).join('');
 
-  const addOpts = state.lots.map((l) => `<option value="${l.id}">${esc(l.lot_number)} — ${esc(l.item_name)} (${fmtQty(l.available_qty)} ${esc(l.unit)})</option>`).join('');
+  const addOpts = state.lots.filter((l) => !l.is_void).map((l) => `<option value="${l.id}">${esc(l.lot_number)} — ${esc(l.item_name)} (${fmtQty(l.available_qty)} ${esc(l.unit)})</option>`).join('');
 
   return `
     <div class="card">
       <div class="card-header">
         <div>
           <h2>🏷️ A4 6-Sticker Sheet Printer (2 × 3 Regular Printer)</h2>
-          <p>Queue: <strong>${totalStickerCount()}</strong> sticker(s) → <strong>${totalPages}</strong> A4 page(s) · Unique Sub-Lot <code>/1, /2, /3…</code> + Barcode + Month Color Bar</p>
+          <p>Queue: <strong>${totalStickerCount()}</strong> sticker(s) → <strong>${totalPages}</strong> A4 page(s) · Sub-Lot <code>/1, /2, /3…</code> + Per-Pack Qty + Barcode + Cut Lines</p>
         </div>
         <div class="btn-row">
           <button class="btn btn-success" ${slots.length === 0 ? 'disabled' : ''} onclick="printA4Stickers()">🖨️ Print A4 Sheet (${totalPages} pg)</button>
@@ -1403,7 +1731,7 @@ function renderStickers() {
       </div>
 
       <div class="info-bar" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-        <span>💡 <strong>Bundle / Bag Serial Tracking:</strong> Every sticker prints <code>LOT/1</code>, <code>LOT/2</code>, <code>LOT/3</code>… so you always know which pieces are gone (e.g. 1, 4, 6) and which are left (2, 3, 5)! Use <strong>Start #</strong> to continue (e.g. 7–12).</span>
+        <span>💡 Every sticker now displays a yellow <strong>📦 1 Roll/Box/Bag = ? Mtr/Kg/Nos</strong> bar so anyone in the godown immediately knows the exact packing size, plus <code>LOT/1, /2, /3…</code>!</span>
         <label style="display:inline-flex; align-items:center; gap:6px; font-weight:800; cursor:pointer; white-space:nowrap;">
           <input type="checkbox" style="width:auto;" ${useSub ? 'checked' : ''} onchange="state.useSubSerial=this.checked; render();" />
           Number /1, /2, /3…
@@ -1429,12 +1757,12 @@ function renderStickers() {
 
       <div class="table-wrap" style="margin-bottom:16px;">
         <table>
-          <thead><tr><th>Lot No. &amp; Serial Range</th><th>Item</th><th class="center">Start #</th><th class="center">Copies</th><th class="right">Remove</th></tr></thead>
+          <thead><tr><th>Lot No. &amp; Serial Range</th><th>Item &amp; Packing</th><th class="center">Start #</th><th class="center">Copies</th><th class="right">Remove</th></tr></thead>
           <tbody>${qRows || '<tr><td colspan="5" class="center muted">Queue is empty. Pick a lot above or click 🏷️ next to any lot.</td></tr>'}</tbody>
         </table>
       </div>
 
-      <h3 style="margin:0 0 10px;">Live Preview — Page 1 (A4 Portrait · 2 × 3 Grid)</h3>
+      <h3 style="margin:0 0 10px;">Live Preview — Page 1 (A4 Portrait · 2 × 3 Grid · Equal Margin + Dotted Cut Lines)</h3>
       <div class="sticker-preview-sheet">${pageSlots.map(renderStickerCard).join('')}</div>
     </div>
   `;
@@ -1533,25 +1861,49 @@ function printA4Stickers() {
   printWithTitle(title);
 }
 
-// ---------------- 9. SETTINGS, MOBILE URL & BACKUP ----------------
+// ---------------- 9. SETTINGS, LAN PIN SECURITY & BACKUP ----------------
 function renderSettings() {
   const s = state.meta.settings;
+  const isServer = state.meta.mode === 'server';
   const ips = (state.meta.lan_ips || []).map((ip) =>
     `<div class="mono" style="font-size:16px; color:#059669; padding:6px 0;">http://${esc(ip)}:${state.meta.port}</div>`
-  ).join('') || '<div class="muted">Connect PC to Wi-Fi to see mobile URL</div>';
+  ).join('') || '<div class="muted">Running in Standalone Browser / PWA Mode (or connect PC to Wi-Fi)</div>';
 
   const colorChips = Object.entries(state.meta.month_colors).map(([m, c]) => {
     const mn = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][Number(m) - 1];
     return `<div style="display:flex; align-items:center; gap:6px; padding:5px 9px; border:1px solid #dbe3ec; border-radius:8px; background:#fff;"><span class="color-dot" style="background:${c.hex}; width:16px; height:16px;"></span><strong>${mn}</strong> <small class="muted">${esc(c.name)}</small></div>`;
   }).join('');
 
+  const pinSection = isServer ? `
+    <div class="card" style="border-top:4px solid ${state.meta.pin_enabled ? '#059669' : '#f59e0b'};">
+      <div class="card-header">
+        <div>
+          <h3>🔒 LAN Wi-Fi Security PIN</h3>
+          <p>${state.meta.pin_enabled ? (state.meta.authenticated ? 'PIN is ON (Unlocked on this device)' : 'PIN is ON — Unlock to make edits/deletes') : 'Recommended: Set a 4+ char PIN so unauthorized Wi-Fi devices cannot alter or wipe stock.'}</p>
+        </div>
+        ${state.meta.pin_enabled && state.meta.authenticated ? `<button class="btn btn-secondary btn-sm" onclick="logoutLanPin()">Lock / Logout</button>` : ''}
+      </div>
+      ${state.meta.pin_enabled && !state.meta.authenticated ? `
+        <form onsubmit="loginLanPin(event)" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input id="lan-login-pin" type="password" placeholder="Enter LAN PIN" required style="max-width:220px;" />
+          <button type="submit" class="btn btn-primary">Unlock</button>
+        </form>
+      ` : `
+        <form onsubmit="setLanPin(event)" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input id="lan-new-pin" type="password" placeholder="${state.meta.pin_enabled ? 'New PIN (blank to disable)' : 'Set 4+ char PIN'}" style="max-width:240px;" />
+          <button type="submit" class="btn btn-success">${state.meta.pin_enabled ? 'Update / Remove PIN' : 'Enable LAN PIN'}</button>
+        </form>
+      `}
+    </div>
+  ` : '';
+
   return `
+    ${pinSection}
     <div class="card">
-      <div class="card-header"><h2>📱 Mobile Browser / Shop-Floor Wi-Fi Access</h2></div>
+      <div class="card-header"><h2>📱 Mobile Browser / Shop-Floor Access</h2></div>
       <div class="success-bar">
-        Any mobile phone or tablet connected to the <strong>same Wi-Fi</strong> as this PC can open the app directly (no install needed):
+        ${isServer ? 'Any mobile phone or tablet connected to the <strong>same Wi-Fi</strong> as this PC can open the app directly:' : 'Standalone PWA Mode — works offline on PC, Laptop &amp; Mobile. Use Backup/Restore (JSON) to move data between devices:'}
         ${ips}
-        <small class="muted">On mobile Chrome → Menu → "Add to Home screen" to use it like an app!</small>
       </div>
     </div>
 
@@ -1572,19 +1924,46 @@ function renderSettings() {
     </div>
 
     <div class="card">
-      <div class="card-header"><h3>Backup, Restore &amp; Data Control</h3></div>
+      <div class="card-header"><h3>Backup, Restore &amp; Data Control (Schema v2 — Cross-Mode Compatible)</h3></div>
       <div class="btn-row">
         <button class="btn btn-primary" onclick="downloadBackup()">⬇️ Download Full Backup (JSON)</button>
         <label class="btn btn-secondary" style="cursor:pointer;">
           ⬆️ Restore Backup (JSON)
           <input type="file" accept=".json" style="display:none" onchange="restoreBackup(event)" />
         </label>
-        <button class="btn btn-secondary" onclick="loadDemoData()">Load Sample Data</button>
-        <button class="btn btn-danger" onclick="resetAllData()">Clear All Data (Start Fresh)</button>
+        <button class="btn btn-secondary" onclick="loadDemoData()">Load Initial Physical Stock</button>
+        <button class="btn btn-danger" onclick="resetAllData()">Clear All Data (Start Empty)</button>
       </div>
-      <p class="muted" style="font-size:12px; margin-top:10px;">Database file stored safely on this PC: <code>D:\\ANGREEZ_GREENHOUSE\\angreez_stock.db</code></p>
+      <p class="muted" style="font-size:12px; margin-top:10px;">Backups now include <strong>Items, Lots, Packing Details, Movements, Process Logs &amp; Monthly Physical Counts</strong>, and work cleanly between PC SQLite Server and Browser/PWA modes.</p>
     </div>
   `;
+}
+
+async function loginLanPin(e) {
+  e.preventDefault();
+  try {
+    await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ pin: document.getElementById('lan-login-pin').value }) });
+    toast('Unlocked!');
+    await render();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function logoutLanPin() {
+  try {
+    await api('/api/auth/logout', { method: 'POST', body: '{}' });
+    toast('Locked.');
+    await render();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function setLanPin(e) {
+  e.preventDefault();
+  const pin = document.getElementById('lan-new-pin').value;
+  try {
+    const res = await api('/api/auth/set-pin', { method: 'POST', body: JSON.stringify({ pin }) });
+    toast(res.pin_enabled ? 'LAN Security PIN saved!' : 'LAN PIN disabled.');
+    await render();
+  } catch (err) { toast(err.message, true); }
 }
 
 async function saveSettings(e) {
@@ -1605,34 +1984,41 @@ async function saveSettings(e) {
 }
 
 async function downloadBackup() {
-  const data = await api('/api/backup');
-  downloadBlob(JSON.stringify(data, null, 2), `Angreez_Backup_${state.meta.today}.json`, 'application/json');
+  try {
+    const data = await api('/api/backup');
+    downloadBlob(JSON.stringify(data, null, 2), `Umapati_Backup_${state.meta.today}.json`, 'application/json');
+  } catch (err) { toast(err.message, true); }
 }
 
 async function restoreBackup(e) {
   const file = e.target.files[0];
+  e.target.value = '';
   if (!file) return;
-  if (!confirm('Restore will replace current database with this backup file. Continue?')) return;
+  if (!confirm('Restore will atomically validate and replace current database with this backup file. Continue?')) return;
   try {
     const text = await file.text();
-    await api('/api/restore', { method: 'POST', body: text });
-    toast('Backup restored successfully!');
+    const res = await api('/api/restore', {
+      method: 'POST',
+      headers: { 'X-Confirm-Destructive': 'YES' },
+      body: text,
+    });
+    toast(`Backup restored! (${res.counts?.items ?? 0} items, ${res.counts?.lots ?? 0} lots)`);
     await render();
   } catch (err) { toast(err.message, true); }
 }
 
 async function loadDemoData() {
   try {
-    const r = await api('/api/load-demo', { method: 'POST', body: '{}' });
-    toast(r.loaded ? 'Sample data loaded!' : r.message);
+    const r = await api('/api/load-demo', { method: 'POST', headers: { 'X-Confirm-Destructive': 'YES' }, body: '{}' });
+    toast(r.loaded ? 'Initial physical stock loaded!' : r.message);
     await render();
   } catch (err) { toast(err.message, true); }
 }
 
 async function resetAllData() {
-  if (!confirm('Are you sure? This will permanently delete ALL items, lots & movements (make a Backup first!).')) return;
+  if (!confirm('Are you sure? This will permanently delete ALL items, lots, movements & physical counts (download a Backup first!).')) return;
   try {
-    await api('/api/reset-all', { method: 'POST', body: '{}' });
+    await api('/api/reset-all', { method: 'POST', headers: { 'X-Confirm-Destructive': 'YES' }, body: '{}' });
     state.stickerQueue = [];
     saveStickerQueue();
     updateStickerBadges();
@@ -1642,18 +2028,18 @@ async function resetAllData() {
 }
 
 // ---------------- Shared Table Helper ----------------
-function renderLotsTable(lots, showStickerBtn = false) {
+function renderLotsTable(lots, showActions = false) {
   const rows = lots.map((l) => `
     <tr>
       <td><span class="color-dot" style="background:${monthColor(l.received_date).hex}"></span> <span class="mono">${esc(l.lot_number)}</span> ${l.is_open ? '<span class="badge b-open">OPEN</span>' : ''}</td>
-      <td><strong>${esc(l.item_name)}</strong> (${esc(l.sku)})</td>
+      <td><strong>${esc(l.item_name)}</strong> (${esc(l.sku)})<br><small class="muted">${esc(formatPackBadge(l))}</small></td>
       <td><span class="badge" style="background:${wfMeta(l.workflow).color}18; color:${wfMeta(l.workflow).color}">${esc(l.workflow)}</span> · ${esc(l.stage)}</td>
       <td class="right"><strong>${fmtQty(l.available_qty)} ${esc(l.unit)}</strong></td>
       <td>${fmtDate(l.received_date)}</td>
-      ${showStickerBtn ? `<td><div class="btn-row" style="flex-wrap:nowrap;"><button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})">+ Sticker</button><button class="btn btn-primary btn-sm" onclick="printSingleLotNow(${l.id})">Print</button></div></td>` : ''}
+      ${showActions ? `<td><div class="btn-row" style="flex-wrap:nowrap;"><button class="btn btn-secondary btn-sm" onclick="openEditLotModal(${l.id})">Edit</button><button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})">+ Sticker</button><button class="btn btn-primary btn-sm" onclick="printSingleLotNow(${l.id})">Print</button></div></td>` : ''}
     </tr>
   `).join('');
-  return `<div class="table-wrap"><table><thead><tr><th>Lot No.</th><th>Item</th><th>Workflow &amp; Stage</th><th class="right">Qty</th><th>Date</th>${showStickerBtn ? '<th>Sticker</th>' : ''}</tr></thead><tbody>${rows || '<tr><td colspan="6" class="center muted">No lots yet.</td></tr>'}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>Lot No.</th><th>Item &amp; Packing</th><th>Workflow &amp; Stage</th><th class="right">Qty</th><th>Date</th>${showActions ? '<th>Actions</th>' : ''}</tr></thead><tbody>${rows || '<tr><td colspan="6" class="center muted">No lots yet.</td></tr>'}</tbody></table></div>`;
 }
 
 function filterTableRows(tableId, q) {

@@ -1,5 +1,5 @@
-const CACHE = 'angreez-erp-v1';
-const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.json', './icon.svg'];
+const CACHE = 'umapati-erp-v6';
+const ASSETS = ['./', './index.html', './styles.css', './seed_data.js', './local_engine.js', './app.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
@@ -13,7 +13,7 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  if (e.request.url.includes('/api/')) return; // never cache API calls
+  if (e.request.url.includes('/api/')) return;
   e.respondWith(
     fetch(e.request)
       .then((res) => {
