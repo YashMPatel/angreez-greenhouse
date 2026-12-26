@@ -78,11 +78,18 @@
     <div id="modal-card" class="modal-card"></div>
   </div>
 
-  <!-- Dedicated Print Area (Only visible when printing A4 Stickers or Monthly Statement) -->
+  <!-- Floating Help / Demo Guide Button (Bottom-Right) -->
+  <button type="button" class="help-fab no-print" onclick="openHelpGuideModal()" title="ગુજરાતી User Guide & Demo (PDF)">
+    <span class="help-fab-q">?</span>
+    <span class="help-fab-txt">Help / Demo</span>
+  </button>
+
+  <!-- Dedicated Print Area (Only visible when printing A4 Stickers, Monthly Statement or User Guide) -->
   <div id="print-area" class="print-only"></div>
 
   <script src="seed_data.js"></script>
   <script src="local_engine.js"></script>
+  <script src="help_guide.js"></script>
   <script src="app.js"></script>
   <script>
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {

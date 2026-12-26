@@ -466,6 +466,7 @@ function openMoreMenu() {
       <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('monthly')">📅 Monthly Stock &amp; Physical Check</button>
       <button class="btn btn-secondary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); navigate('settings')">⚙️ Settings, PIN Lock &amp; Backup</button>
       <button class="btn btn-primary" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); openShareInstallModal()">📲 Install App &amp; Share (WhatsApp / Email)</button>
+      <button class="btn btn-success" style="justify-content:flex-start; padding:12px;" onclick="closeModal(); openHelpGuideModal()">📖 ગુજરાતી User Guide &amp; Demo (PDF)</button>
     </div>
   `);
 }
@@ -477,7 +478,9 @@ function openModal(html) {
 
 function closeModal() {
   document.getElementById('modal-root').classList.add('hidden');
-  document.getElementById('modal-card').innerHTML = '';
+  const card = document.getElementById('modal-card');
+  card.classList.remove('ug-modal-wide');
+  card.innerHTML = '';
 }
 
 // ---------------- Master Render ----------------
