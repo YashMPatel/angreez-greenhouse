@@ -669,7 +669,7 @@ tbody tr:last-child td { border-bottom: none; }
 @media print {
   @page {
     size: A4 portrait;
-    margin: 4mm;
+    margin: 2mm;
   }
   html, body {
     background: #fff !important;
@@ -682,20 +682,21 @@ tbody tr:last-child td { border-bottom: none; }
   .print-only { display: block !important; }
 
   .a4-sticker-page {
-    width: 100%;
-    height: 288mm;
+    width: 206mm;
+    height: 292mm;
+    margin: 0 auto;
     display: grid;
     grid-template-columns: 1fr 1fr;
     grid-template-rows: repeat(3, 1fr);
     gap: 0;
     page-break-after: always;
     box-sizing: border-box;
-    border: 1px dotted #cbd5e1;
+    overflow: hidden;
   }
   .a4-sticker-page:last-child { page-break-after: auto; }
 
   .stk-cell {
-    padding: 5.5mm !important;
+    padding: 3mm !important;
     display: flex;
     box-sizing: border-box;
   }
@@ -707,13 +708,26 @@ tbody tr:last-child td { border-bottom: none; }
   }
 
   .lot-sticker {
-    border: 1.2px solid #94a3b8 !important;
+    border: 1.3px solid #64748b !important;
     border-radius: 2.5mm;
     min-height: 0 !important;
     width: 100%;
     height: 100%;
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
   }
+  .lot-sticker .stk-bar { padding: 2.2mm 3.2mm; font-size: 9.5pt; }
+  .lot-sticker .stk-body { padding: 2.6mm 3.2mm; gap: 1.5mm; justify-content: space-between; }
+  .lot-sticker .stk-lot-no { font-size: 13pt; }
+  .lot-sticker .stk-item { font-size: 13pt; padding: 1.6mm 0; }
+  .lot-sticker .stk-item small { font-size: 8.5pt; }
+  .lot-sticker .stk-meta-grid { gap: 1.4mm 2.5mm; }
+  .lot-sticker .stk-meta-grid div b { font-size: 7pt; }
+  .lot-sticker .stk-meta-grid div span { font-size: 9.5pt; }
+  .lot-sticker .stk-barcode svg { height: 11mm; }
+  .lot-sticker .stk-footer { padding: 1.8mm 3mm; font-size: 8.5pt; }
   .lot-sticker.empty-slot {
     border: 1px dashed #e2e8f0 !important;
     color: transparent !important;
