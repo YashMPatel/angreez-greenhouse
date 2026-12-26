@@ -1,4 +1,4 @@
-const CACHE = 'umapati-erp-v8';
+const CACHE = 'umapati-erp-v9';
 const ASSETS = ['./', './index.html', './styles.css', './seed_data.js', './local_engine.js', './app.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {
