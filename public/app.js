@@ -230,7 +230,46 @@ function oldestLotMap() {
 }
 
 function totalStickerCount() {
-  return state.stickerQueue.reduce((s, x) => s + Number(x.copies || 1), 0);
+  return state.stickerQueue.reduce((s, x) => s + (Array.isArray(x.pieceNos) && x.pieceNos.length ? x.pieceNos.length : Number(x.copies || 1)), 0);
+}
+
+function formatPieceRanges(nums) {
+  if (!nums || !nums.length) return '';
+  const s = [...new Set(nums.map(Number))].sort((a, b) => a - b);
+  const out = [];
+  let start = s[0], prev = s[0];
+  for (let i = 1; i < s.length; i++) {
+    if (s[i] === prev + 1) prev = s[i];
+    else { out.push(prev > start ? `${start}-${prev}` : String(start)); start = prev = s[i]; }
+  }
+  out.push(prev > start ? `${start}-${prev}` : String(start));
+  return out.join(', ');
+}
+
+function parsePieceRangeInput(text) {
+  const out = new Set();
+  String(text || '').split(/[,\s]+/).filter(Boolean).forEach((tok) => {
+    const m = /^(\d+)\s*-\s*(\d+)$/.exec(tok);
+    if (m) {
+      const a = Math.min(Number(m[1]), Number(m[2]));
+      const b = Math.max(Number(m[1]), Number(m[2]));
+      for (let i = a; i <= Math.min(b, a + 500); i++) if (i >= 1) out.add(i);
+    } else if (/^\d+$/.test(tok)) {
+      const n = Number(tok);
+      if (n >= 1) out.add(n);
+    }
+  });
+  return [...out].sort((a, b) => a - b);
+}
+
+function renderPieceSummaryBadges(l) {
+  if (!l || !l.pieces_total) return '';
+  const left = l.in_stock_ranges || 'None';
+  const out = l.dispatched_ranges || '';
+  return `<div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px;">
+    <span class="badge b-ok" title="Remaining In-Stock Piece Numbers">Left: ${esc(left)} (${l.pieces_in_stock}/${l.pieces_total})</span>
+    ${out ? `<span class="badge b-bad" title="Already Dispatched Piece Numbers">Out: ${esc(out)}</span>` : ''}
+  </div>`;
 }
 
 function updateStickerBadges() {
@@ -319,10 +358,19 @@ function renderStickerCard(slot) {
   const pq = Number(lot.pack_qty_per || 0);
   const perPackText = (pu && pq > 0) ? `1 ${pu} = ${fmtQty(pq)} ${lot.unit}` : '';
   const packDetail = lot.packing_info || lot.specs || '—';
-  const packCount = Number(lot.pack_count || 0);
+  const pieceTotal = Number(lot.pieces_total || 0);
+  const packCount = pieceTotal > 0 ? pieceTotal : Number(lot.pack_count || 0);
   const packPill = (showSerial && pu)
     ? `${pu} #${serialNo}${packCount > 0 ? `/${packCount}` : (totalCopies > 1 ? `/${slot.endNo || totalCopies}` : '')}`
     : (showSerial ? `#${serialNo}${totalCopies > 1 ? `/${slot.endNo || totalCopies}` : ''}` : '');
+  const hasExactPieceQty = slot && slot.pieceQty !== undefined && slot.pieceQty !== null;
+  const qtyLabel = hasExactPieceQty ? `This ${pu || 'Piece'} Qty` : 'Lot Balance / Total';
+  const qtyDisplay = hasExactPieceQty
+    ? `${fmtQty(slot.pieceQty)} ${esc(lot.unit)}`
+    : `${fmtQty(lot.available_qty)} ${esc(lot.unit)} ${lot.initial_qty !== lot.available_qty ? `<small>(Init ${fmtQty(lot.initial_qty)})</small>` : ''}`;
+  const remainHint = (!hasExactPieceQty && lot.pieces_total > 0 && lot.in_stock_ranges)
+    ? `<div style="font-size:9.5px; color:#065f46; font-weight:800;">In Stock #${esc(lot.in_stock_ranges)} (${lot.pieces_in_stock}/${lot.pieces_total})</div>`
+    : '';
 
   return `
     <div class="stk-cell">
@@ -345,13 +393,14 @@ function renderStickerCard(slot) {
         </div>
         ${perPackText ? `<div style="background:#fef9c3; border:1px solid #facc15; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:900; color:#713f12; text-align:center;">📦 ${esc(perPackText)}</div>` : ''}
         <div class="stk-meta-grid">
-          <div><b>Lot Balance / Total</b><span>${fmtQty(lot.available_qty)} ${esc(lot.unit)} ${lot.initial_qty !== lot.available_qty ? `<small>(Init ${fmtQty(lot.initial_qty)})</small>` : ''}</span></div>
+          <div><b>${qtyLabel}</b><span>${qtyDisplay}</span></div>
           <div><b>${isFG ? 'Mfg Date' : 'Stock Date'}</b><span>${fmtDate(lot.received_date)}</span></div>
           <div><b>Packing / Details</b><span style="font-size:10.5px;">${esc(packDetail)}</span></div>
           <div><b>Rack / Bin</b><span>${esc(lot.rack_location || '—')}</span></div>
           <div><b>${isFG ? 'Source / Dept' : 'Supplier / Source'}</b><span style="font-size:10.5px;">${esc(lot.party_name || '—')}</span></div>
           <div><b>Bill / Ref</b><span>${esc(lot.bill_ref || '—')}</span></div>
         </div>
+        ${remainHint}
         <div class="stk-barcode">${barcodeSVG(displayLotNo)}</div>
       </div>
       <div class="stk-footer">
@@ -379,7 +428,13 @@ async function loadCore() {
   document.title = `${companyName()} — Stock, Workflow & A4 Sticker ERP`;
   const lotMap = Object.fromEntries(lots.map((l) => [l.id, l]));
   state.stickerQueue = state.stickerQueue
-    .map((entry) => ({ lot: lotMap[entry.lot.id] || entry.lot, copies: entry.copies, startNo: entry.startNo || 1 }))
+    .map((entry) => ({
+      lot: lotMap[entry.lot.id] || entry.lot,
+      copies: entry.copies,
+      startNo: entry.startNo || 1,
+      pieceNos: entry.pieceNos || null,
+      pieceQtyMap: entry.pieceQtyMap || null,
+    }))
     .filter((entry) => !!entry.lot && !entry.lot.is_void);
   updateStickerBadges();
 }
@@ -783,6 +838,7 @@ function renderOutward() {
           <span class="mono">${esc(l.lot_number)}</span>
           ${isOldest ? '<span class="badge b-fifo">OLDEST • FIFO</span>' : ''}
           ${l.is_open ? '<span class="badge b-open">OPEN/CUT</span>' : ''}
+          ${renderPieceSummaryBadges(l)}
         </td>
         <td><strong>${esc(l.item_name)}</strong><br><small class="muted">${esc(l.sku)} · ${esc(l.category)} · Rack: ${esc(l.rack_location || '—')}</small></td>
         <td><small>${esc(packStr)}</small></td>
@@ -792,6 +848,7 @@ function renderOutward() {
         <td>
           <div class="btn-row" style="flex-wrap:nowrap;">
             <button class="btn btn-danger btn-sm" onclick="openOutwardModal(${l.id})">Dispatch</button>
+            <button class="btn btn-primary btn-sm" onclick="openPiecesModal(${l.id})" title="Track /1, /2, /3… Pieces">${l.pieces_total ? `Pcs (${l.pieces_in_stock})` : 'Pcs'}</button>
             <button class="btn btn-secondary btn-sm" onclick="openEditLotModal(${l.id})" title="Edit / Adjust Physical Qty">Edit</button>
             <button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})" title="Add to A4 Sticker Queue">🏷️</button>
           </div>
@@ -824,11 +881,41 @@ function renderOutward() {
   `;
 }
 
-function openOutwardModal(lotId) {
+async function openOutwardModal(lotId) {
   const lot = state.lots.find((l) => l.id === lotId);
   if (!lot) return;
   const oldest = oldestLotMap()[lot.item_id];
   const needsOverride = oldest && oldest.id !== lot.id;
+
+  let pieces = [];
+  try {
+    const pData = await api(`/api/lots/${lotId}/pieces`);
+    pieces = pData.pieces || [];
+  } catch {}
+  window._omPieces = pieces;
+  window._omSelected = new Set();
+
+  const inStockPieces = pieces.filter((p) => p.status === 'IN_STOCK');
+  const piecePickerHtml = pieces.length ? `
+    <div class="full" style="background:#f8fafc; border:1.5px solid #cbd5e1; border-radius:10px; padding:10px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+        <strong style="font-size:13px;">🎯 Pick Exact Pieces to Dispatch (${inStockPieces.length}/${pieces.length} in stock)</strong>
+        <input id="om-range-in" placeholder="Quick type e.g. 1,2,7-9" style="width:170px; padding:4px 8px; font-size:12px;" oninput="applyOutwardPieceRange(this.value)" />
+      </div>
+      <div id="om-piece-chips" style="display:flex; flex-wrap:wrap; gap:5px; max-height:130px; overflow-y:auto;">
+        ${pieces.map((p) => {
+          const isOut = p.status !== 'IN_STOCK';
+          return `<button type="button" data-pno="${p.piece_no}" ${isOut ? 'disabled' : `onclick="toggleOutwardPiece(${p.piece_no})"`}
+            class="btn btn-sm ${isOut ? 'btn-secondary' : 'btn-secondary'}"
+            style="padding:4px 8px; font-size:11.5px; ${isOut ? 'opacity:0.45; text-decoration:line-through; background:#fee2e2; color:#991b1b;' : 'background:#dcfce7; color:#166534; border-color:#86efac;'}"
+            title="${isOut ? `Already dispatched ${p.dispatched_date || ''} ${p.party_name || ''}` : `In stock: ${fmtQty(p.qty)} ${lot.unit} ${p.notes || ''}`}">
+            /${p.piece_no} <small>(${fmtQty(p.qty)})</small>
+          </button>`;
+        }).join('')}
+      </div>
+      <div id="om-piece-summary" style="font-size:12px; color:#475569; margin-top:6px;">Tap pieces above (or leave blank to dispatch custom partial qty).</div>
+    </div>
+  ` : '';
 
   openModal(`
     <div class="modal-head">
@@ -845,6 +932,7 @@ function openOutwardModal(lotId) {
       </div>
     ` : ''}
     <form onsubmit="submitOutward(event, ${lot.id}, ${needsOverride ? 'true' : 'false'})" class="form-grid">
+      ${piecePickerHtml}
       <label class="field">Type *
         <select id="om-dir">
           <option value="OUTWARD">Outward / Customer Dispatch</option>
@@ -857,7 +945,7 @@ function openOutwardModal(lotId) {
         <input id="om-date" type="date" required value="${state.meta.today}" />
       </label>
       <label class="field">Quantity to Out * (Max ${fmtQty(lot.available_qty)})
-        <input id="om-qty" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required value="${lot.available_qty}" />
+        <input id="om-qty" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required value="${inStockPieces.length ? '' : lot.available_qty}" placeholder="Select pieces or type qty" />
       </label>
       <label class="field">Customer / Party / Site
         <input id="om-party" placeholder="Party or Department Name" />
@@ -888,6 +976,48 @@ function openOutwardModal(lotId) {
   `);
 }
 
+function syncOutwardPieceUI() {
+  const pieces = window._omPieces || [];
+  const sel = window._omSelected || new Set();
+  let sum = 0;
+  document.querySelectorAll('#om-piece-chips button[data-pno]').forEach((btn) => {
+    const pno = Number(btn.dataset.pno);
+    const p = pieces.find((x) => x.piece_no === pno);
+    if (!p || p.status !== 'IN_STOCK') return;
+    const isSel = sel.has(pno);
+    btn.style.background = isSel ? '#0f172a' : '#dcfce7';
+    btn.style.color = isSel ? '#ffffff' : '#166534';
+    btn.style.borderColor = isSel ? '#0f172a' : '#86efac';
+    if (isSel) sum += Number(p.qty || 0);
+  });
+  const qtyEl = document.getElementById('om-qty');
+  const sumEl = document.getElementById('om-piece-summary');
+  if (sel.size > 0) {
+    const r = Math.round(sum * 1000) / 1000;
+    if (qtyEl) qtyEl.value = String(r);
+    if (sumEl) {
+      const rem = pieces.filter((p) => p.status === 'IN_STOCK' && !sel.has(p.piece_no)).map((p) => p.piece_no);
+      sumEl.innerHTML = `<strong style="color:#0f172a;">Dispatching: #${esc(formatPieceRanges([...sel]))}</strong> (${sel.size} pcs = <strong>${fmtQty(r)}</strong>) &nbsp;·&nbsp; <span style="color:#065f46;">Will Remain: #${esc(formatPieceRanges(rem) || 'None')}</span>`;
+    }
+  } else if (sumEl) {
+    sumEl.textContent = 'Tap pieces above (or leave blank to dispatch custom partial qty).';
+  }
+}
+
+function toggleOutwardPiece(pno) {
+  if (!window._omSelected) window._omSelected = new Set();
+  if (window._omSelected.has(pno)) window._omSelected.delete(pno);
+  else window._omSelected.add(pno);
+  syncOutwardPieceUI();
+}
+
+function applyOutwardPieceRange(text) {
+  const pieces = window._omPieces || [];
+  const validInStock = new Set(pieces.filter((p) => p.status === 'IN_STOCK').map((p) => p.piece_no));
+  window._omSelected = new Set(parsePieceRangeInput(text).filter((n) => validInStock.has(n)));
+  syncOutwardPieceUI();
+}
+
 async function submitOutward(e, lotId, needsOverride) {
   e.preventDefault();
   const payload = {
@@ -900,6 +1030,9 @@ async function submitOutward(e, lotId, needsOverride) {
     vehicle_no: document.getElementById('om-veh').value,
     remarks: document.getElementById('om-rem').value,
   };
+  if (window._omSelected && window._omSelected.size > 0) {
+    payload.piece_nos = [...window._omSelected].sort((a, b) => a - b);
+  }
   if (needsOverride) {
     payload.fifo_override = !!document.getElementById('om-fifo-ov')?.checked;
     payload.override_reason = (document.getElementById('om-fifo-reason')?.value || '').trim();
@@ -907,11 +1040,143 @@ async function submitOutward(e, lotId, needsOverride) {
   try {
     const updated = await api('/api/outward', { method: 'POST', body: JSON.stringify(payload) });
     closeModal();
-    toast(`Dispatched from ${updated.lot_number}. Balance: ${fmtQty(updated.available_qty)} ${updated.unit}`);
+    const remTxt = updated.pieces_total ? ` | In Stock: #${updated.in_stock_ranges || 'None'}` : '';
+    toast(`Dispatched from ${updated.lot_number}. Bal: ${fmtQty(updated.available_qty)} ${updated.unit}${remTxt}`);
     await render();
   } catch (err) {
     toast(err.message, true);
   }
+}
+
+// ---------------- SUB-LOT PIECES MANAGER (/1, /2, /3...) ----------------
+async function openPiecesModal(lotId) {
+  try {
+    const data = await api(`/api/lots/${lotId}/pieces`);
+    const lot = data.lot;
+    const pieces = data.pieces || [];
+    const inStock = pieces.filter((p) => p.status === 'IN_STOCK');
+    const outPcs = pieces.filter((p) => p.status !== 'IN_STOCK');
+    const hasOut = outPcs.length > 0;
+    const rows = pieces.map((p) => {
+      const isOut = p.status !== 'IN_STOCK';
+      return `
+        <tr style="${isOut ? 'background:#fef2f2; color:#7f1d1d;' : ''}">
+          <td class="mono">/${p.piece_no}</td>
+          <td class="right"><strong>${fmtQty(p.qty)} ${esc(lot.unit)}</strong></td>
+          <td>${isOut ? `<span class="badge b-bad">DISPATCHED</span>` : `<span class="badge b-ok">IN STOCK</span>`}</td>
+          <td><small>${isOut ? `${fmtDate(p.dispatched_date)} ${esc(p.party_name || '')} ${esc(p.doc_ref || '')}` : esc(p.notes || 'Ready')}</small></td>
+          <td class="right">
+            <button class="btn btn-secondary btn-sm" onclick="togglePieceStatus(${lot.id}, ${p.piece_no}, '${isOut ? 'IN_STOCK' : 'DISPATCHED'}')">${isOut ? 'Restore' : 'Mark Out'}</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    openModal(`
+      <div class="modal-head">
+        <div>
+          <small class="muted">${esc(lot.sku)} · Bal: ${fmtQty(lot.available_qty)} ${esc(lot.unit)}</small>
+          <h3>Pieces (/1, /2, /3…): ${esc(lot.lot_number)}</h3>
+          <div class="muted">${esc(lot.item_name)}</div>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
+      </div>
+      ${pieces.length ? `
+        <div class="info-bar" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <div>
+            <strong>🟢 In Stock:</strong> #${esc(formatPieceRanges(inStock.map((p) => p.piece_no)) || 'None')} (${inStock.length}/${pieces.length})
+            ${outPcs.length ? `<br><strong>🔴 Dispatched:</strong> #${esc(formatPieceRanges(outPcs.map((p) => p.piece_no)))}` : ''}
+          </div>
+          ${inStock.length ? `<button class="btn btn-success btn-sm" onclick="queueRemainingPieces(${lot.id})">🏷️ Queue Remaining (${inStock.length})</button>` : ''}
+        </div>
+        <div class="table-wrap" style="max-height:260px; overflow-y:auto; margin-bottom:12px;">
+          <table>
+            <thead><tr><th>Piece</th><th class="right">Qty</th><th>Status</th><th>Details</th><th class="right">Toggle</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      ` : `<div class="info-bar">No numbered pieces created yet for this lot. Generate below so you can track exactly which <code>/1, /2, /3…</code> are dispatched vs remaining!</div>`}
+
+      ${!hasOut ? `
+        <details ${pieces.length ? '' : 'open'} style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:9px; padding:10px; margin-bottom:10px;">
+          <summary style="cursor:pointer; font-weight:800;">⚡ Auto-Generate Pieces from Equal Packing (e.g. 10 × 100 Mtr)</summary>
+          <form onsubmit="generateLotPieces(event, ${lot.id})" class="form-grid" style="margin-top:8px;">
+            <label class="field">Number of Full Packs<input id="gp-cnt" type="number" min="1" max="300" required value="${esc(lot.pack_count || 1)}" /></label>
+            <label class="field">Qty per Pack (${esc(lot.unit)})<input id="gp-per" type="number" step="0.001" min="0.001" required value="${esc(lot.pack_qty_per || lot.available_qty)}" /></label>
+            <label class="field">Extra Loose Qty (Optional)<input id="gp-loose" type="number" step="0.001" min="0" value="${esc(lot.loose_qty || 0)}" /></label>
+            <div style="display:flex; align-items:end;"><button type="submit" class="btn btn-primary" style="width:100%;">Generate Pieces</button></div>
+          </form>
+        </details>
+        <details style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:9px; padding:10px;">
+          <summary style="cursor:pointer; font-weight:800;">📋 Paste Unequal Roll/Cut Weights (e.g. 38.6, 40.1, 38…)</summary>
+          <form onsubmit="generateLotPiecesFromList(event, ${lot.id})" style="margin-top:8px; display:grid; gap:8px;">
+            <textarea id="gp-list" rows="2" placeholder="Paste comma-separated numbers e.g. 38.6, 40.1, 38, 39.9, 18.2"></textarea>
+            <button type="submit" class="btn btn-primary btn-sm" style="justify-self:end;">Create Pieces from List</button>
+          </form>
+        </details>
+      ` : `<div class="muted" style="font-size:12px;">Note: Toggle buttons above change piece checklist only (use <strong>Dispatch</strong> / <strong>Edit Lot</strong> to adjust total stock balance).</div>`}
+    `);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function generateLotPieces(e, lotId) {
+  e.preventDefault();
+  try {
+    await api(`/api/lots/${lotId}/pieces`, {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: 'generate',
+        pack_count: Number(document.getElementById('gp-cnt').value),
+        pack_qty_per: Number(document.getElementById('gp-per').value),
+        loose_qty: Number(document.getElementById('gp-loose').value || 0),
+      }),
+    });
+    toast('Pieces generated!');
+    await render();
+    openPiecesModal(lotId);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function generateLotPiecesFromList(e, lotId) {
+  e.preventDefault();
+  const raw = document.getElementById('gp-list').value;
+  const qtys = raw.split(/[,\n\s]+/).map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0);
+  if (!qtys.length) return toast('Enter valid comma-separated positive numbers.', true);
+  try {
+    await api(`/api/lots/${lotId}/pieces`, { method: 'POST', body: JSON.stringify({ mode: 'from_list', qtys }) });
+    toast(`Created ${qtys.length} numbered pieces!`);
+    await render();
+    openPiecesModal(lotId);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function togglePieceStatus(lotId, pieceNo, nextStatus) {
+  try {
+    await api(`/api/lots/${lotId}/pieces`, { method: 'POST', body: JSON.stringify({ mode: 'toggle', piece_no: pieceNo, status: nextStatus }) });
+    await render();
+    openPiecesModal(lotId);
+  } catch (err) { toast(err.message, true); }
+}
+
+async function queueRemainingPieces(lotId) {
+  try {
+    const data = await api(`/api/lots/${lotId}/pieces`);
+    const lot = data.lot;
+    const inStock = (data.pieces || []).filter((p) => p.status === 'IN_STOCK');
+    if (!inStock.length) return toast('No remaining in-stock pieces.', true);
+    const pieceNos = inStock.map((p) => p.piece_no);
+    const pieceQtyMap = {};
+    inStock.forEach((p) => { pieceQtyMap[p.piece_no] = p.qty; });
+    state.stickerQueue = state.stickerQueue.filter((x) => x.lot.id !== lot.id);
+    state.stickerQueue.push({ lot, copies: pieceNos.length, startNo: pieceNos[0], pieceNos, pieceQtyMap });
+    saveStickerQueue();
+    updateStickerBadges();
+    closeModal();
+    toast(`Queued remaining ${pieceNos.length} stickers (#${formatPieceRanges(pieceNos)})!`);
+    navigate('stickers');
+  } catch (err) { toast(err.message, true); }
 }
 
 // ---------------- EDIT LOT & VOID LOT MODAL ----------------
@@ -1667,6 +1932,21 @@ function buildExpandedStickerSlots() {
   const slots = [];
   for (let i = 1; i < state.startSlot; i++) slots.push(null);
   state.stickerQueue.forEach((entry) => {
+    if (Array.isArray(entry.pieceNos) && entry.pieceNos.length) {
+      const qm = entry.pieceQtyMap || {};
+      entry.pieceNos.forEach((pno) => {
+        slots.push({
+          lot: entry.lot,
+          serialNo: pno,
+          totalCopies: entry.pieceNos.length,
+          startNo: entry.pieceNos[0],
+          endNo: entry.pieceNos[entry.pieceNos.length - 1],
+          forceSerial: true,
+          pieceQty: qm[pno] !== undefined ? qm[pno] : null,
+        });
+      });
+      return;
+    }
     const copies = Math.max(1, Number(entry.copies || 1));
     const startNo = Math.max(1, Number(entry.startNo || 1));
     const endNo = startNo + copies - 1;
@@ -1692,23 +1972,24 @@ function renderStickers() {
   const useSub = state.useSubSerial !== false;
 
   const qRows = state.stickerQueue.map((entry, idx) => {
-    const copies = Math.max(1, Number(entry.copies || 1));
+    const isExact = Array.isArray(entry.pieceNos) && entry.pieceNos.length > 0;
+    const copies = isExact ? entry.pieceNos.length : Math.max(1, Number(entry.copies || 1));
     const startNo = Math.max(1, Number(entry.startNo || 1));
     const endNo = startNo + copies - 1;
-    const rangeLabel = useSub ? `/${startNo}${copies > 1 ? ` → /${endNo}` : ''}` : 'Same Lot #';
+    const rangeLabel = isExact ? `Exact #${formatPieceRanges(entry.pieceNos)}` : (useSub ? `/${startNo}${copies > 1 ? ` → /${endNo}` : ''}` : 'Same Lot #');
     return `
     <tr>
       <td><span class="color-dot" style="background:${monthColor(entry.lot.received_date).hex}"></span> <span class="mono">${esc(entry.lot.lot_number)}</span> <small class="badge b-info">${esc(rangeLabel)}</small></td>
       <td><strong>${esc(entry.lot.item_name)}</strong><br><small class="muted">${esc(formatPackBadge(entry.lot))}</small></td>
       <td class="center">
-        <input type="number" min="1" max="999" value="${startNo}" style="width:64px; text-align:center; padding:4px 6px;" onchange="changeStickerStartNo(${idx}, this.value)" title="Starting piece number (e.g. 1 or 7)" />
+        ${isExact ? '<small class="muted">Custom</small>' : `<input type="number" min="1" max="999" value="${startNo}" style="width:64px; text-align:center; padding:4px 6px;" onchange="changeStickerStartNo(${idx}, this.value)" title="Starting piece number (e.g. 1 or 7)" />`}
       </td>
       <td class="center">
-        <div class="btn-row" style="justify-content:center; flex-wrap:nowrap;">
+        ${isExact ? `<strong>${copies}</strong>` : `<div class="btn-row" style="justify-content:center; flex-wrap:nowrap;">
           <button class="btn btn-secondary btn-sm" onclick="changeStickerCopies(${idx}, -1)">-</button>
           <strong>${copies}</strong>
           <button class="btn btn-secondary btn-sm" onclick="changeStickerCopies(${idx}, 1)">+</button>
-        </div>
+        </div>`}
       </td>
       <td class="right"><button class="btn btn-danger btn-sm" onclick="removeStickerItem(${idx})">Remove</button></td>
     </tr>
@@ -2031,12 +2312,12 @@ async function resetAllData() {
 function renderLotsTable(lots, showActions = false) {
   const rows = lots.map((l) => `
     <tr>
-      <td><span class="color-dot" style="background:${monthColor(l.received_date).hex}"></span> <span class="mono">${esc(l.lot_number)}</span> ${l.is_open ? '<span class="badge b-open">OPEN</span>' : ''}</td>
+      <td><span class="color-dot" style="background:${monthColor(l.received_date).hex}"></span> <span class="mono">${esc(l.lot_number)}</span> ${l.is_open ? '<span class="badge b-open">OPEN</span>' : ''}${renderPieceSummaryBadges(l)}</td>
       <td><strong>${esc(l.item_name)}</strong> (${esc(l.sku)})<br><small class="muted">${esc(formatPackBadge(l))}</small></td>
       <td><span class="badge" style="background:${wfMeta(l.workflow).color}18; color:${wfMeta(l.workflow).color}">${esc(l.workflow)}</span> · ${esc(l.stage)}</td>
       <td class="right"><strong>${fmtQty(l.available_qty)} ${esc(l.unit)}</strong></td>
       <td>${fmtDate(l.received_date)}</td>
-      ${showActions ? `<td><div class="btn-row" style="flex-wrap:nowrap;"><button class="btn btn-secondary btn-sm" onclick="openEditLotModal(${l.id})">Edit</button><button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})">+ Sticker</button><button class="btn btn-primary btn-sm" onclick="printSingleLotNow(${l.id})">Print</button></div></td>` : ''}
+      ${showActions ? `<td><div class="btn-row" style="flex-wrap:nowrap;"><button class="btn btn-primary btn-sm" onclick="openPiecesModal(${l.id})">${l.pieces_total ? `Pcs (${l.pieces_in_stock})` : 'Pcs'}</button><button class="btn btn-secondary btn-sm" onclick="openEditLotModal(${l.id})">Edit</button><button class="btn btn-secondary btn-sm" onclick="queueLotById(${l.id})">+ Sticker</button><button class="btn btn-secondary btn-sm" onclick="printSingleLotNow(${l.id})">Print</button></div></td>` : ''}
     </tr>
   `).join('');
   return `<div class="table-wrap"><table><thead><tr><th>Lot No.</th><th>Item &amp; Packing</th><th>Workflow &amp; Stage</th><th class="right">Qty</th><th>Date</th>${showActions ? '<th>Actions</th>' : ''}</tr></thead><tbody>${rows || '<tr><td colspan="6" class="center muted">No lots yet.</td></tr>'}</tbody></table></div>`;

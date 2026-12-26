@@ -160,6 +160,7 @@
       movements: [],
       process_logs: [],
       physical_counts: [],
+      lot_pieces: [],
       counters: {},
       seq: { items: 0, lots: 0, movements: 0, process_logs: 0 },
     };
@@ -370,6 +371,29 @@
       };
     });
 
+    const rawPieces = body.lot_pieces || [];
+    if (!Array.isArray(rawPieces)) throw new Error("Backup 'lot_pieces' must be an array.");
+    const seenLp = new Set();
+    const lot_pieces = rawPieces.map((lp) => {
+      const lot_id = parseIntStrict(lp.lot_id, 'lot_piece.lot_id', { min: 1 });
+      const piece_no = parseIntStrict(lp.piece_no, 'lot_piece.piece_no', { min: 1 });
+      if (!lotIds.has(lot_id)) throw new Error(`lot_piece references missing lot_id ${lot_id}.`);
+      const k = `${lot_id}|${piece_no}`;
+      if (seenLp.has(k)) throw new Error(`Duplicate lot_piece for lot ${lot_id} #${piece_no}.`);
+      seenLp.add(k);
+      const st = String(lp.status || 'IN_STOCK').toUpperCase();
+      return {
+        lot_id, piece_no,
+        qty: parseFiniteNum(lp.qty, 'lot_piece.qty', { min: 0, def: 0 }),
+        status: st === 'DISPATCHED' ? 'DISPATCHED' : 'IN_STOCK',
+        movement_id: parseIntStrict(lp.movement_id, 'lot_piece.movement_id', { min: 1, allowNull: true }),
+        dispatched_date: String(lp.dispatched_date || '').trim(),
+        party_name: String(lp.party_name || '').trim(),
+        doc_ref: String(lp.doc_ref || '').trim(),
+        notes: String(lp.notes || '').trim(),
+      };
+    });
+
     return {
       schema_version: SCHEMA_VERSION,
       settings,
@@ -378,6 +402,7 @@
       movements,
       process_logs,
       physical_counts,
+      lot_pieces,
       counters,
       seq: {
         items: Math.max(0, ...items.map((x) => x.id || 0)),
@@ -388,12 +413,59 @@
     };
   }
 
+  function formatPieceRanges(nums) {
+    if (!nums || !nums.length) return '';
+    const s = [...new Set(nums.map(Number))].sort((a, b) => a - b);
+    const out = [];
+    let start = s[0], prev = s[0];
+    for (let i = 1; i < s.length; i++) {
+      if (s[i] === prev + 1) prev = s[i];
+      else { out.push(prev > start ? `${start}-${prev}` : String(start)); start = prev = s[i]; }
+    }
+    out.push(prev > start ? `${start}-${prev}` : String(start));
+    return out.join(', ');
+  }
+
+  function autoCreateLotPieces(db, lotId, totalQty, packQtyPer, packCount, looseQty) {
+    const cnt = parseInt(packCount || 0, 10);
+    const per = Number(packQtyPer || 0);
+    const loose = Number(looseQty || 0);
+    if (cnt <= 0 || cnt > 200 || per <= 0) return 0;
+    if (Math.abs(round3(cnt * per + loose) - Number(totalQty)) > 0.05) return 0;
+    if (!Array.isArray(db.lot_pieces)) db.lot_pieces = [];
+    for (let i = 1; i <= cnt; i++) {
+      if (!db.lot_pieces.some((p) => p.lot_id === lotId && p.piece_no === i)) {
+        db.lot_pieces.push({ lot_id: lotId, piece_no: i, qty: round3(per), status: 'IN_STOCK', movement_id: null, dispatched_date: '', party_name: '', doc_ref: '', notes: '' });
+      }
+    }
+    if (loose > 0 && !db.lot_pieces.some((p) => p.lot_id === lotId && p.piece_no === cnt + 1)) {
+      db.lot_pieces.push({ lot_id: lotId, piece_no: cnt + 1, qty: round3(loose), status: 'IN_STOCK', movement_id: null, dispatched_date: '', party_name: '', doc_ref: '', notes: 'Loose' });
+    }
+    return cnt + (loose > 0 ? 1 : 0);
+  }
+
+  function syncLotPackCountsFromPieces(db, lot) {
+    const rows = (db.lot_pieces || []).filter((p) => p.lot_id === lot.id && p.status === 'IN_STOCK');
+    const per = Number(lot.pack_qty_per || 0);
+    let fullCnt = 0, looseSum = 0;
+    rows.forEach((r) => {
+      const q = Number(r.qty || 0);
+      const isLoose = String(r.notes || '').toLowerCase().includes('loose');
+      if (per > 0 && Math.abs(q - per) < 1e-3 && !isLoose) fullCnt++;
+      else if (per <= 0) fullCnt++;
+      else looseSum += q;
+    });
+    lot.pack_count = fullCnt;
+    lot.loose_qty = round3(looseSum);
+  }
+
   function loadDb() {
     try {
       const raw = localStorage.getItem(DB_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed.physical_counts)) parsed.physical_counts = [];
+        if (!Array.isArray(parsed.lot_pieces)) parsed.lot_pieces = [];
         return parsed;
       }
     } catch {}
@@ -408,6 +480,9 @@
 
   function enrichLot(db, l) {
     const it = db.items.find((x) => x.id === l.item_id) || {};
+    const ps = (db.lot_pieces || []).filter((p) => p.lot_id === l.id).sort((a, b) => a.piece_no - b.piece_no);
+    const inNos = ps.filter((p) => p.status === 'IN_STOCK').map((p) => p.piece_no);
+    const outNos = ps.filter((p) => p.status !== 'IN_STOCK').map((p) => p.piece_no);
     return {
       ...l,
       pack_unit: l.pack_unit || '',
@@ -422,6 +497,13 @@
       alt_factor: it.alt_factor || 1,
       category: it.category || '',
       hsn_code: it.hsn_code || '',
+      pieces_total: ps.length,
+      pieces_in_stock: inNos.length,
+      pieces_dispatched: outNos.length,
+      in_stock_nos: inNos,
+      dispatched_nos: outNos,
+      in_stock_ranges: formatPieceRanges(inNos),
+      dispatched_ranges: formatPieceRanges(outNos),
     };
   }
 
@@ -552,12 +634,21 @@
         });
         return { month, rows };
       }
+      if (path.startsWith('/api/lots/') && path.endsWith('/pieces')) {
+        const lotId = parseIntStrict(path.split('/')[3], 'Lot ID', { min: 1 });
+        const lot = db.lots.find((x) => x.id === lotId);
+        if (!lot) throw new Error('Lot not found.');
+        const pieces = (db.lot_pieces || []).filter((p) => p.lot_id === lotId).sort((a, b) => a.piece_no - b.piece_no);
+        return { lot: enrichLot(db, lot), pieces };
+      }
       if (path === '/api/backup') {
         return {
           schema_version: SCHEMA_VERSION, exported_at: n,
           settings: db.settings, items: db.items, lots: db.lots,
           movements: db.movements, process_logs: db.process_logs,
-          physical_counts: db.physical_counts || [], counters: db.counters,
+          physical_counts: db.physical_counts || [],
+          lot_pieces: db.lot_pieces || [],
+          counters: db.counters,
         };
       }
     }
@@ -615,6 +706,7 @@
           qc_status: qc, is_void: 0, parent_lot_id: null, notes: String(body.notes || '').trim(), created_at: n,
         };
         db.lots.push(lot);
+        autoCreateLotPieces(db, lot.id, qty, pack_qty_per, pack_count, loose_qty);
         db.movements.push({
           id: ++db.seq.movements, movement_date: d, lot_id: lot.id, item_id: it.id, workflow: wf, direction: 'INWARD',
           stage_from: 'Supplier / Opening', stage_to: stage, qty_in: qty, qty_out: 0, wastage_qty: 0,
@@ -625,11 +717,27 @@
       }
       if (path === '/api/outward') {
         const lotId = parseIntStrict(body.lot_id, 'Lot', { min: 1 });
-        const qty = parseFiniteNum(body.qty, 'Outward Quantity', { min: 0.001 });
+        const pieceNos = Array.isArray(body.piece_nos) && body.piece_nos.length
+          ? [...new Set(body.piece_nos.map((p) => parseIntStrict(p, 'piece_no', { min: 1 })))].sort((a, b) => a - b)
+          : [];
+        let qty = parseFiniteNum(body.qty, 'Outward Quantity', { min: 0.001, allowNull: pieceNos.length > 0 });
         const moveDate = parseIsoDate(body.movement_date, 'Movement Date', localToday());
         const dir = VALID_DIRECTIONS.includes(String(body.direction || '').toUpperCase()) ? String(body.direction).toUpperCase() : 'OUTWARD';
         const lot = db.lots.find((x) => x.id === lotId);
         if (!lot || lot.is_void) throw new Error('Selected lot not found or has been voided.');
+        if (!Array.isArray(db.lot_pieces)) db.lot_pieces = [];
+
+        const selectedPieces = [];
+        if (pieceNos.length) {
+          pieceNos.forEach((pno) => {
+            const p = db.lot_pieces.find((x) => x.lot_id === lotId && x.piece_no === pno);
+            if (!p) throw new Error(`Piece #${pno} does not exist in this lot.`);
+            if (p.status !== 'IN_STOCK') throw new Error(`Piece #${pno} is already dispatched.`);
+            selectedPieces.push(p);
+          });
+          if (qty === null) qty = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+        }
+        if (qty === null || qty <= 0) throw new Error('Outward Quantity must be > 0.');
         if (qty > Number(lot.available_qty) + 1e-6) throw new Error(`Insufficient stock in ${lot.lot_number}. Available: ${lot.available_qty}`);
 
         // FIFO Enforcement
@@ -646,20 +754,35 @@
           const prefix = `[FIFO OVERRIDE (oldest: ${oldest.lot_number}): ${reasonText}]`;
           remarks = overrideReason && remarks && overrideReason !== remarks ? `${prefix} ${remarks}` : prefix;
         }
+        if (pieceNos.length) {
+          remarks = `[Pieces: ${formatPieceRanges(pieceNos)}] ${remarks}`.trim();
+        }
 
         const oldStage = lot.stage;
+        const party_name = String(body.party_name || '').trim();
+        const doc_ref = String(body.doc_ref || '').trim();
         lot.available_qty = round3(Math.max(0, Number(lot.available_qty) - qty));
         lot.is_open = (lot.available_qty > 0 && lot.available_qty < Number(lot.initial_qty)) ? 1 : 0;
         if (lot.available_qty === 0) lot.stage = lot.workflow === 'TD' ? 'Outward' : 'Dispatched';
+        const mid = ++db.seq.movements;
         db.movements.push({
-          id: ++db.seq.movements, movement_date: moveDate, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow,
+          id: mid, movement_date: moveDate, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow,
           direction: dir, stage_from: oldStage, stage_to: String(body.stage_to || (dir === 'OUTWARD' ? 'Outward / Dispatch' : dir)),
           qty_in: 0, qty_out: qty, wastage_qty: 0,
-          party_or_operator: String(body.party_name || '').trim(),
-          doc_ref: String(body.doc_ref || '').trim(),
+          party_or_operator: party_name, doc_ref,
           vehicle_no: String(body.vehicle_no || '').trim(),
           remarks, created_at: n,
         });
+        if (selectedPieces.length) {
+          selectedPieces.forEach((p) => {
+            p.status = 'DISPATCHED';
+            p.movement_id = mid;
+            p.dispatched_date = moveDate;
+            p.party_name = party_name;
+            p.doc_ref = doc_ref;
+          });
+          syncLotPackCountsFromPieces(db, lot);
+        }
         saveDb(db); return enrichLot(db, lot);
       }
       if (path === '/api/process-move') {
@@ -765,6 +888,63 @@
         db.movements.push({ id: ++db.seq.movements, movement_date: d, lot_id: fgLot.id, item_id: fgIt.id, workflow: 'ASM', direction: 'PROCESS_IN', stage_from: 'Assembly', stage_to: 'FG', qty_in: outQ, qty_out: 0, wastage_qty: 0, party_or_operator: op, doc_ref: docRef, vehicle_no: '', remarks: 'From: ' + summary.join(', '), created_at: n });
         saveDb(db); return enrichLot(db, fgLot);
       }
+      if (path.startsWith('/api/lots/') && path.endsWith('/pieces')) {
+        const lotId = parseIntStrict(path.split('/')[3], 'Lot ID', { min: 1 });
+        const lot = db.lots.find((x) => x.id === lotId);
+        if (!lot) throw new Error('Lot not found.');
+        if (!Array.isArray(db.lot_pieces)) db.lot_pieces = [];
+        const mode = String(body.mode || 'save').toLowerCase();
+        if (mode === 'generate') {
+          const cnt = parseIntStrict(body.pack_count, 'Pack Count', { min: 1 });
+          if (cnt > 300) throw new Error('Maximum 300 numbered pieces per batch.');
+          const per = parseFiniteNum(body.pack_qty_per, 'Qty per Pack', { min: 0.001 });
+          const loose = parseFiniteNum(body.loose_qty, 'Loose Qty', { min: 0, def: 0 });
+          if (db.lot_pieces.some((p) => p.lot_id === lotId && p.status === 'DISPATCHED')) {
+            throw new Error('Cannot regenerate after some pieces are already dispatched. Edit individual pieces instead.');
+          }
+          db.lot_pieces = db.lot_pieces.filter((p) => p.lot_id !== lotId);
+          for (let i = 1; i <= cnt; i++) {
+            db.lot_pieces.push({ lot_id: lotId, piece_no: i, qty: per, status: 'IN_STOCK', movement_id: null, dispatched_date: '', party_name: '', doc_ref: '', notes: '' });
+          }
+          if (loose > 0) {
+            db.lot_pieces.push({ lot_id: lotId, piece_no: cnt + 1, qty: loose, status: 'IN_STOCK', movement_id: null, dispatched_date: '', party_name: '', doc_ref: '', notes: 'Loose' });
+          }
+          syncLotPackCountsFromPieces(db, lot);
+        } else if (mode === 'from_list') {
+          const vals = body.qtys || [];
+          if (!Array.isArray(vals) || !vals.length) throw new Error('Provide a list of piece quantities.');
+          if (vals.length > 300) throw new Error('Maximum 300 pieces at once.');
+          if (db.lot_pieces.some((p) => p.lot_id === lotId && p.status === 'DISPATCHED')) {
+            throw new Error('Cannot replace after some pieces are already dispatched.');
+          }
+          db.lot_pieces = db.lot_pieces.filter((p) => p.lot_id !== lotId);
+          vals.forEach((rawq, idx) => {
+            const q = parseFiniteNum(rawq, `Piece #${idx + 1} qty`, { min: 0.001 });
+            db.lot_pieces.push({ lot_id: lotId, piece_no: idx + 1, qty: q, status: 'IN_STOCK', movement_id: null, dispatched_date: '', party_name: '', doc_ref: '', notes: '' });
+          });
+          syncLotPackCountsFromPieces(db, lot);
+        } else if (mode === 'toggle') {
+          const pno = parseIntStrict(body.piece_no, 'piece_no', { min: 1 });
+          const stNew = String(body.status || 'IN_STOCK').toUpperCase() === 'DISPATCHED' ? 'DISPATCHED' : 'IN_STOCK';
+          const row = db.lot_pieces.find((p) => p.lot_id === lotId && p.piece_no === pno);
+          if (!row) throw new Error(`Piece #${pno} not found.`);
+          row.status = stNew;
+          row.dispatched_date = body.dispatched_date || (stNew === 'DISPATCHED' ? localToday() : '');
+          row.party_name = stNew === 'IN_STOCK' ? '' : String(body.party_name ?? row.party_name ?? '');
+          row.doc_ref = stNew === 'IN_STOCK' ? '' : String(body.doc_ref ?? row.doc_ref ?? '');
+          syncLotPackCountsFromPieces(db, lot);
+        } else {
+          const pno = parseIntStrict(body.piece_no, 'piece_no', { min: 1 });
+          const qtyVal = parseFiniteNum(body.qty, 'Piece Qty', { min: 0 });
+          const notesVal = String(body.notes || '').trim();
+          const row = db.lot_pieces.find((p) => p.lot_id === lotId && p.piece_no === pno);
+          if (row) { row.qty = qtyVal; row.notes = notesVal; }
+          else db.lot_pieces.push({ lot_id: lotId, piece_no: pno, qty: qtyVal, status: 'IN_STOCK', movement_id: null, dispatched_date: '', party_name: '', doc_ref: '', notes: notesVal });
+          syncLotPackCountsFromPieces(db, lot);
+        }
+        saveDb(db);
+        return { ok: true, pieces: db.lot_pieces.filter((p) => p.lot_id === lotId).sort((a, b) => a.piece_no - b.piece_no) };
+      }
       if (path.startsWith('/api/lots/') && path.endsWith('/void')) {
         const lotId = parseIntStrict(path.split('/')[3], 'Lot ID', { min: 1 });
         const lot = db.lots.find((x) => x.id === lotId);
@@ -775,6 +955,9 @@
         if (lot.available_qty > 0) {
           db.movements.push({ id: ++db.seq.movements, movement_date: vd, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow, direction: 'ADJUSTMENT', stage_from: lot.stage, stage_to: 'VOID', qty_in: 0, qty_out: lot.available_qty, wastage_qty: 0, party_or_operator: 'System', doc_ref: lot.lot_number, vehicle_no: '', remarks: `LOT VOIDED: ${reason}`, created_at: n });
         }
+        (db.lot_pieces || []).filter((p) => p.lot_id === lotId && p.status === 'IN_STOCK').forEach((p) => {
+          p.status = 'DISPATCHED'; p.dispatched_date = vd; p.notes = `VOIDED: ${reason}`;
+        });
         lot.available_qty = 0; lot.is_open = 0; lot.is_void = 1; lot.qc_status = 'VOID';
         lot.notes = `${lot.notes ? lot.notes + ' | ' : ''}VOIDED (${vd}): ${reason}`;
         saveDb(db); return enrichLot(db, lot);

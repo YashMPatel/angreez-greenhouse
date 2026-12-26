@@ -367,6 +367,20 @@ def init_db():
                 last_seen TEXT NOT NULL,
                 ip TEXT DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS lot_pieces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lot_id INTEGER NOT NULL REFERENCES lots(id) ON DELETE CASCADE,
+                piece_no INTEGER NOT NULL,
+                qty REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'IN_STOCK',
+                movement_id INTEGER,
+                dispatched_date TEXT DEFAULT '',
+                party_name TEXT DEFAULT '',
+                doc_ref TEXT DEFAULT '',
+                notes TEXT DEFAULT '',
+                UNIQUE(lot_id, piece_no)
+            );
             """
         )
 
@@ -475,6 +489,100 @@ def rows_to_dicts(rows):
 def public_settings(conn):
     rows = conn.execute("SELECT key, value FROM settings").fetchall()
     return {r["key"]: r["value"] for r in rows if r["key"] not in SECRET_SETTING_KEYS}
+
+
+def _format_piece_ranges(nums):
+    if not nums:
+        return ""
+    s = sorted({int(x) for x in nums})
+    ranges = []
+    start = prev = s[0]
+    for n in s[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}-{prev}" if prev > start else str(start))
+            start = prev = n
+    ranges.append(f"{start}-{prev}" if prev > start else str(start))
+    return ", ".join(ranges)
+
+
+def _auto_create_lot_pieces(conn, lot_id, total_qty, pack_qty_per, pack_count, loose_qty):
+    """Auto-create numbered /1, /2, ... pieces when packing math matches total_qty cleanly."""
+    cnt = int(pack_count or 0)
+    per = float(pack_qty_per or 0)
+    loose = float(loose_qty or 0)
+    if cnt <= 0 or cnt > 200 or per <= 0:
+        return 0
+    expected = safe_round(cnt * per + loose)
+    if abs(expected - float(total_qty)) > 0.05:
+        return 0
+    created = 0
+    for i in range(1, cnt + 1):
+        conn.execute(
+            "INSERT OR IGNORE INTO lot_pieces (lot_id, piece_no, qty, status) VALUES (?, ?, ?, 'IN_STOCK')",
+            (lot_id, i, safe_round(per)),
+        )
+        created += 1
+    if loose > 0:
+        conn.execute(
+            "INSERT OR IGNORE INTO lot_pieces (lot_id, piece_no, qty, status, notes) VALUES (?, ?, ?, 'IN_STOCK', 'Loose')",
+            (lot_id, cnt + 1, safe_round(loose)),
+        )
+        created += 1
+    return created
+
+
+def _attach_piece_summaries(conn, lot_dicts):
+    if not lot_dicts:
+        return lot_dicts
+    ids = [l["id"] for l in lot_dicts]
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT lot_id, piece_no, qty, status FROM lot_pieces WHERE lot_id IN ({placeholders}) ORDER BY piece_no ASC",
+        ids,
+    ).fetchall()
+    by_lot = {}
+    for r in rows:
+        by_lot.setdefault(r["lot_id"], []).append(r)
+    for l in lot_dicts:
+        ps = by_lot.get(l["id"], [])
+        in_nos = [r["piece_no"] for r in ps if r["status"] == "IN_STOCK"]
+        out_nos = [r["piece_no"] for r in ps if r["status"] != "IN_STOCK"]
+        l["pieces_total"] = len(ps)
+        l["pieces_in_stock"] = len(in_nos)
+        l["pieces_dispatched"] = len(out_nos)
+        l["in_stock_nos"] = in_nos
+        l["dispatched_nos"] = out_nos
+        l["in_stock_ranges"] = _format_piece_ranges(in_nos)
+        l["dispatched_ranges"] = _format_piece_ranges(out_nos)
+    return lot_dicts
+
+
+def _sync_lot_pack_counts_from_pieces(conn, lot_id):
+    lot = conn.execute("SELECT pack_qty_per, pack_unit, loose_qty FROM lots WHERE id=?", (lot_id,)).fetchone()
+    if not lot:
+        return
+    rows = conn.execute(
+        "SELECT qty, notes FROM lot_pieces WHERE lot_id=? AND status='IN_STOCK'",
+        (lot_id,),
+    ).fetchall()
+    per = float(lot["pack_qty_per"] or 0)
+    full_cnt = 0
+    loose_sum = 0.0
+    for r in rows:
+        q = float(r["qty"] or 0)
+        is_loose_note = "loose" in str(r["notes"] or "").lower()
+        if per > 0 and abs(q - per) < 1e-3 and not is_loose_note:
+            full_cnt += 1
+        elif per <= 0:
+            full_cnt += 1
+        else:
+            loose_sum += q
+    conn.execute(
+        "UPDATE lots SET pack_count=?, loose_qty=? WHERE id=?",
+        (full_cnt, safe_round(loose_sum), lot_id),
+    )
 
 
 def _normalize_settings(raw):
@@ -705,7 +813,41 @@ def _validate_backup_payload(body):
             "updated_at": str(pc.get("updated_at") or datetime.now().isoformat(timespec="seconds")),
         })
 
-    return settings, items, lots, movements, process_logs, counters, pcounts
+    return settings, items, lots, movements, process_logs, counters, pcounts, _validate_lot_pieces(body.get("lot_pieces", []), lot_ids)
+
+
+def _validate_lot_pieces(raw_pieces, lot_ids):
+    if raw_pieces is None:
+        return []
+    if not isinstance(raw_pieces, list):
+        raise ValueError("Backup 'lot_pieces' must be an array.")
+    out = []
+    seen = set()
+    for lp in raw_pieces:
+        if not isinstance(lp, dict):
+            raise ValueError("Invalid lot_piece entry in backup.")
+        lid = parse_int(lp.get("lot_id"), "lot_piece.lot_id", min_val=1)
+        pno = parse_int(lp.get("piece_no"), "lot_piece.piece_no", min_val=1)
+        if lid not in lot_ids:
+            raise ValueError(f"lot_piece references missing lot_id {lid}.")
+        if (lid, pno) in seen:
+            raise ValueError(f"Duplicate lot_piece for lot {lid} #{pno}.")
+        seen.add((lid, pno))
+        st = str(lp.get("status", "IN_STOCK")).strip().upper()
+        if st not in ("IN_STOCK", "DISPATCHED"):
+            st = "IN_STOCK"
+        out.append({
+            "lot_id": lid,
+            "piece_no": pno,
+            "qty": parse_finite_float(lp.get("qty", 0), "lot_piece.qty", min_val=0, default=0),
+            "status": st,
+            "movement_id": parse_int(lp.get("movement_id"), "lot_piece.movement_id", min_val=1, allow_none=True),
+            "dispatched_date": str(lp.get("dispatched_date") or "").strip(),
+            "party_name": str(lp.get("party_name") or "").strip(),
+            "doc_ref": str(lp.get("doc_ref") or "").strip(),
+            "notes": str(lp.get("notes") or "").strip(),
+        })
+    return out
 
 
 class AppHandler(SimpleHTTPRequestHandler):
@@ -973,8 +1115,22 @@ class AppHandler(SimpleHTTPRequestHandler):
                 if only_avail:
                     sql += " AND l.available_qty > 0 AND l.is_void = 0"
                 sql += " ORDER BY l.received_date ASC, l.id ASC"
-                rows = conn.execute(sql, params).fetchall()
-                return self._send_json(rows_to_dicts(rows))
+                rows = rows_to_dicts(conn.execute(sql, params).fetchall())
+                return self._send_json(_attach_piece_summaries(conn, rows))
+
+            if path.startswith("/api/lots/") and path.endswith("/pieces"):
+                parts = path.strip("/").split("/")
+                lot_id = parse_int(parts[2], "Lot ID", min_val=1)
+                lot = conn.execute(
+                    "SELECT l.*, i.sku, i.name as item_name, i.unit FROM lots l JOIN items i ON i.id=l.item_id WHERE l.id=?",
+                    (lot_id,),
+                ).fetchone()
+                if not lot:
+                    return self._send_error("Lot not found", 404)
+                pieces = rows_to_dicts(conn.execute(
+                    "SELECT * FROM lot_pieces WHERE lot_id=? ORDER BY piece_no ASC", (lot_id,)
+                ).fetchall())
+                return self._send_json({"lot": dict(lot), "pieces": pieces})
 
             if path == "/api/movements":
                 item_id = (qs.get("item_id") or [""])[0].strip()
@@ -1092,6 +1248,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     "movements": rows_to_dicts(conn.execute("SELECT * FROM movements ORDER BY id ASC").fetchall()),
                     "process_logs": rows_to_dicts(conn.execute("SELECT * FROM process_logs ORDER BY id ASC").fetchall()),
                     "physical_counts": rows_to_dicts(conn.execute("SELECT * FROM physical_counts ORDER BY month ASC, item_id ASC").fetchall()),
+                    "lot_pieces": rows_to_dicts(conn.execute("SELECT * FROM lot_pieces ORDER BY lot_id ASC, piece_no ASC").fetchall()),
                     "counters": counters,
                 }
                 return self._send_json(data)
@@ -1250,6 +1407,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     ),
                 )
                 lot_id = cur.lastrowid
+                _auto_create_lot_pieces(conn, lot_id, qty, pack_qty_per, pack_count, loose_qty)
                 conn.execute(
                     """INSERT INTO movements (movement_date, lot_id, item_id, workflow, direction, stage_from, stage_to,
                        qty_in, qty_out, wastage_qty, party_or_operator, doc_ref, vehicle_no, remarks, created_at)
@@ -1273,7 +1431,12 @@ class AppHandler(SimpleHTTPRequestHandler):
 
             if path == "/api/outward":
                 lot_id = parse_int(body.get("lot_id"), "Lot", min_val=1)
-                qty = parse_finite_float(body.get("qty"), "Outward Quantity", min_val=0.001)
+                raw_piece_nos = body.get("piece_nos")
+                piece_nos = []
+                if isinstance(raw_piece_nos, list) and raw_piece_nos:
+                    piece_nos = sorted({parse_int(p, "piece_no", min_val=1) for p in raw_piece_nos})
+                qty_raw = body.get("qty")
+                qty = parse_finite_float(qty_raw, "Outward Quantity", min_val=0.001, allow_none=bool(piece_nos))
                 move_date = parse_iso_date(body.get("movement_date"), "Movement Date", default=date.today().isoformat())
                 direction = str(body.get("direction") or "OUTWARD").strip().upper()
                 if direction not in VALID_DIRECTIONS:
@@ -1281,12 +1444,36 @@ class AppHandler(SimpleHTTPRequestHandler):
                 fifo_override = bool(body.get("fifo_override"))
                 override_reason = str(body.get("override_reason") or "").strip()
                 remarks = str(body.get("remarks", "")).strip()
+                party_name = str(body.get("party_name", "")).strip()
+                doc_ref = str(body.get("doc_ref", "")).strip()
 
                 conn.execute("BEGIN IMMEDIATE")
                 lot = conn.execute("SELECT * FROM lots WHERE id=?", (lot_id,)).fetchone()
                 if not lot or lot["is_void"]:
                     conn.execute("ROLLBACK")
                     raise ValueError("Selected lot not found or has been voided.")
+
+                selected_pieces = []
+                if piece_nos:
+                    placeholders = ",".join("?" for _ in piece_nos)
+                    found = conn.execute(
+                        f"SELECT * FROM lot_pieces WHERE lot_id=? AND piece_no IN ({placeholders}) ORDER BY piece_no ASC",
+                        [lot_id, *piece_nos],
+                    ).fetchall()
+                    if len(found) != len(piece_nos):
+                        conn.execute("ROLLBACK")
+                        raise ValueError("One or more selected piece numbers do not exist in this lot.")
+                    already_out = [r["piece_no"] for r in found if r["status"] != "IN_STOCK"]
+                    if already_out:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Piece(s) already dispatched: {_format_piece_ranges(already_out)}")
+                    selected_pieces = found
+                    piece_sum = safe_round(sum(float(r["qty"] or 0) for r in found))
+                    if qty is None:
+                        qty = piece_sum
+                if qty is None or qty <= 0:
+                    conn.execute("ROLLBACK")
+                    raise ValueError("Outward Quantity must be > 0.")
                 if qty > float(lot["available_qty"]) + 1e-6:
                     conn.execute("ROLLBACK")
                     raise ValueError(f"Insufficient stock in {lot['lot_number']}. Available: {lot['available_qty']}")
@@ -1311,6 +1498,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                     prefix = f"[FIFO OVERRIDE (oldest: {oldest['lot_number']}): {reason_text}]"
                     remarks = f"{prefix} {remarks}".strip() if override_reason and remarks and override_reason != remarks else prefix
 
+                if piece_nos:
+                    ptag = f"[Pieces: {_format_piece_ranges(piece_nos)}]"
+                    remarks = f"{ptag} {remarks}".strip()
+
                 old_stage = lot["stage"]
                 new_avail = safe_round(max(0.0, float(lot["available_qty"]) - qty))
                 is_open = 1 if (0 < new_avail < float(lot["initial_qty"])) else 0
@@ -1321,27 +1512,35 @@ class AppHandler(SimpleHTTPRequestHandler):
                     "UPDATE lots SET available_qty=?, is_open=?, stage=? WHERE id=?",
                     (new_avail, is_open, new_stage, lot_id),
                 )
-                conn.execute(
+                mcur = conn.execute(
                     """INSERT INTO movements (movement_date, lot_id, item_id, workflow, direction, stage_from, stage_to,
                        qty_in, qty_out, wastage_qty, party_or_operator, doc_ref, vehicle_no, remarks, created_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?)""",
                     (
                         move_date, lot_id, lot["item_id"], lot["workflow"], direction, old_stage, stage_to,
-                        qty,
-                        str(body.get("party_name", "")).strip(),
-                        str(body.get("doc_ref", "")).strip(),
+                        qty, party_name, doc_ref,
                         str(body.get("vehicle_no", "")).strip(),
                         remarks,
                         now,
                     ),
                 )
+                if selected_pieces:
+                    mid = mcur.lastrowid
+                    placeholders = ",".join("?" for _ in piece_nos)
+                    conn.execute(
+                        f"""UPDATE lot_pieces SET status='DISPATCHED', movement_id=?, dispatched_date=?, party_name=?, doc_ref=?
+                            WHERE lot_id=? AND piece_no IN ({placeholders})""",
+                        [mid, move_date, party_name, doc_ref, lot_id, *piece_nos],
+                    )
+                    _sync_lot_pack_counts_from_pieces(conn, lot_id)
                 conn.execute("COMMIT")
-                updated = conn.execute(
+                updated = dict(conn.execute(
                     """SELECT l.*, i.sku, i.name as item_name, i.unit
                        FROM lots l JOIN items i ON i.id = l.item_id WHERE l.id=?""",
                     (lot_id,),
-                ).fetchone()
-                return self._send_json(dict(updated))
+                ).fetchone())
+                _attach_piece_summaries(conn, [updated])
+                return self._send_json(updated)
 
             if path == "/api/process-move":
                 lot_id = parse_int(body.get("lot_id"), "Source Lot", min_val=1)
@@ -1560,6 +1759,83 @@ class AppHandler(SimpleHTTPRequestHandler):
                 ).fetchone()
                 return self._send_json(dict(fg_lot), 201)
 
+            if path.startswith("/api/lots/") and path.endswith("/pieces"):
+                parts = path.strip("/").split("/")
+                lot_id = parse_int(parts[2], "Lot ID", min_val=1)
+                conn.execute("BEGIN IMMEDIATE")
+                lot = conn.execute("SELECT * FROM lots WHERE id=?", (lot_id,)).fetchone()
+                if not lot:
+                    conn.execute("ROLLBACK")
+                    raise ValueError("Lot not found.")
+                mode = str(body.get("mode") or "save").strip().lower()
+                if mode == "generate":
+                    cnt = parse_int(body.get("pack_count"), "Pack Count", min_val=1)
+                    if cnt > 300:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Maximum 300 numbered pieces per generate batch.")
+                    per = parse_finite_float(body.get("pack_qty_per"), "Qty per Pack", min_val=0.001)
+                    loose = parse_finite_float(body.get("loose_qty"), "Loose Qty", min_val=0, default=0)
+                    already = conn.execute("SELECT COUNT(*) as c FROM lot_pieces WHERE lot_id=? AND status='DISPATCHED'", (lot_id,)).fetchone()["c"]
+                    if already > 0:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Cannot regenerate after some pieces are already dispatched. Edit individual pieces instead.")
+                    conn.execute("DELETE FROM lot_pieces WHERE lot_id=?", (lot_id,))
+                    for i in range(1, cnt + 1):
+                        conn.execute("INSERT INTO lot_pieces (lot_id, piece_no, qty, status) VALUES (?, ?, ?, 'IN_STOCK')", (lot_id, i, per))
+                    if loose > 0:
+                        conn.execute("INSERT INTO lot_pieces (lot_id, piece_no, qty, status, notes) VALUES (?, ?, ?, 'IN_STOCK', 'Loose')", (lot_id, cnt + 1, loose))
+                    _sync_lot_pack_counts_from_pieces(conn, lot_id)
+                elif mode == "from_list":
+                    vals = body.get("qtys") or []
+                    if not isinstance(vals, list) or not vals:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Provide a list of piece quantities.")
+                    if len(vals) > 300:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Maximum 300 pieces at once.")
+                    already = conn.execute("SELECT COUNT(*) as c FROM lot_pieces WHERE lot_id=? AND status='DISPATCHED'", (lot_id,)).fetchone()["c"]
+                    if already > 0:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Cannot replace after some pieces are already dispatched.")
+                    conn.execute("DELETE FROM lot_pieces WHERE lot_id=?", (lot_id,))
+                    for idx, rawq in enumerate(vals, start=1):
+                        q = parse_finite_float(rawq, f"Piece #{idx} qty", min_val=0.001)
+                        conn.execute("INSERT INTO lot_pieces (lot_id, piece_no, qty, status) VALUES (?, ?, ?, 'IN_STOCK')", (lot_id, idx, q))
+                    _sync_lot_pack_counts_from_pieces(conn, lot_id)
+                elif mode == "toggle":
+                    pno = parse_int(body.get("piece_no"), "piece_no", min_val=1)
+                    st_new = str(body.get("status", "IN_STOCK")).strip().upper()
+                    if st_new not in ("IN_STOCK", "DISPATCHED"):
+                        st_new = "IN_STOCK"
+                    row = conn.execute("SELECT * FROM lot_pieces WHERE lot_id=? AND piece_no=?", (lot_id, pno)).fetchone()
+                    if not row:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Piece #{pno} not found.")
+                    conn.execute(
+                        "UPDATE lot_pieces SET status=?, dispatched_date=?, party_name=?, doc_ref=? WHERE lot_id=? AND piece_no=?",
+                        (
+                            st_new,
+                            str(body.get("dispatched_date") or (date.today().isoformat() if st_new == "DISPATCHED" else "")),
+                            str(body.get("party_name") or ("" if st_new == "IN_STOCK" else row["party_name"])),
+                            str(body.get("doc_ref") or ("" if st_new == "IN_STOCK" else row["doc_ref"])),
+                            lot_id, pno,
+                        ),
+                    )
+                    _sync_lot_pack_counts_from_pieces(conn, lot_id)
+                else:
+                    pno = parse_int(body.get("piece_no"), "piece_no", min_val=1)
+                    qty_val = parse_finite_float(body.get("qty"), "Piece Qty", min_val=0)
+                    notes_val = str(body.get("notes") or "").strip()
+                    conn.execute(
+                        """INSERT INTO lot_pieces (lot_id, piece_no, qty, status, notes) VALUES (?, ?, ?, 'IN_STOCK', ?)
+                           ON CONFLICT(lot_id, piece_no) DO UPDATE SET qty=excluded.qty, notes=excluded.notes""",
+                        (lot_id, pno, qty_val, notes_val),
+                    )
+                    _sync_lot_pack_counts_from_pieces(conn, lot_id)
+                conn.execute("COMMIT")
+                pieces = rows_to_dicts(conn.execute("SELECT * FROM lot_pieces WHERE lot_id=? ORDER BY piece_no ASC", (lot_id,)).fetchall())
+                return self._send_json({"ok": True, "pieces": pieces})
+
             if path.startswith("/api/lots/") and path.endswith("/void"):
                 parts = path.strip("/").split("/")
                 lot_id = parse_int(parts[2], "Lot ID", min_val=1)
@@ -1581,6 +1857,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                            VALUES (?, ?, ?, ?, 'ADJUSTMENT', ?, 'VOID', 0, ?, 0, 'System', ?, ?, ?)""",
                         (void_date, lot_id, lot["item_id"], lot["workflow"], lot["stage"], rem, lot["lot_number"], f"LOT VOIDED: {reason}", now),
                     )
+                conn.execute(
+                    "UPDATE lot_pieces SET status='DISPATCHED', dispatched_date=?, notes=? WHERE lot_id=? AND status='IN_STOCK'",
+                    (void_date, f"VOIDED: {reason}", lot_id),
+                )
                 note = f"{lot['notes']} | VOIDED ({void_date}): {reason}".strip(" |")
                 conn.execute(
                     "UPDATE lots SET available_qty=0, is_open=0, is_void=1, qc_status='VOID', notes=? WHERE id=?",
@@ -1639,6 +1919,7 @@ class AppHandler(SimpleHTTPRequestHandler):
 
             if path == "/api/reset-all":
                 conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM lot_pieces")
                 conn.execute("DELETE FROM physical_counts")
                 conn.execute("DELETE FROM process_logs")
                 conn.execute("DELETE FROM movements")
@@ -1663,7 +1944,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     if idx != -1:
                         json_part = raw_js[idx + len(marker):].strip().rstrip(";").strip()
                         payload = json.loads(json_part)
-                        settings, items, lots, movements, process_logs, counters, pcounts = _validate_backup_payload(payload)
+                        settings, items, lots, movements, process_logs, counters, pcounts, lpieces = _validate_backup_payload(payload)
                         for k, v in settings.items():
                             conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
                         for it in items:
@@ -1697,6 +1978,13 @@ class AppHandler(SimpleHTTPRequestHandler):
                                  m["stage_from"], m["stage_to"], m["qty_in"], m["qty_out"], m["wastage_qty"],
                                  m["party_or_operator"], m["doc_ref"], m["vehicle_no"], m["remarks"], m["created_at"]),
                             )
+                        for lp in lpieces:
+                            conn.execute(
+                                """INSERT INTO lot_pieces (lot_id, piece_no, qty, status, movement_id, dispatched_date, party_name, doc_ref, notes)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (lp["lot_id"], lp["piece_no"], lp["qty"], lp["status"], lp["movement_id"],
+                                 lp["dispatched_date"], lp["party_name"], lp["doc_ref"], lp["notes"]),
+                            )
                         for prefix, last_num in counters.items():
                             conn.execute("INSERT OR REPLACE INTO counters (prefix, last_num) VALUES (?, ?)", (prefix, last_num))
                         conn.execute("COMMIT")
@@ -1707,10 +1995,11 @@ class AppHandler(SimpleHTTPRequestHandler):
 
             if path == "/api/restore":
                 # Validate EVERYTHING before touching DB, then restore atomically!
-                settings, items, lots, movements, process_logs, counters, pcounts = _validate_backup_payload(body)
+                settings, items, lots, movements, process_logs, counters, pcounts, lpieces = _validate_backup_payload(body)
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     # Keep existing PIN hash/salt intact
+                    conn.execute("DELETE FROM lot_pieces")
                     conn.execute("DELETE FROM physical_counts")
                     conn.execute("DELETE FROM process_logs")
                     conn.execute("DELETE FROM movements")
@@ -1768,6 +2057,13 @@ class AppHandler(SimpleHTTPRequestHandler):
                         conn.execute(
                             "INSERT INTO physical_counts (month, item_id, physical_qty, notes, updated_at) VALUES (?, ?, ?, ?, ?)",
                             (pc["month"], pc["item_id"], pc["physical_qty"], pc["notes"], pc["updated_at"]),
+                        )
+                    for lp in lpieces:
+                        conn.execute(
+                            """INSERT INTO lot_pieces (lot_id, piece_no, qty, status, movement_id, dispatched_date, party_name, doc_ref, notes)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (lp["lot_id"], lp["piece_no"], lp["qty"], lp["status"], lp["movement_id"],
+                             lp["dispatched_date"], lp["party_name"], lp["doc_ref"], lp["notes"]),
                         )
                     conn.execute("COMMIT")
                 except Exception:
