@@ -2196,8 +2196,9 @@ function renderSettings() {
       <form onsubmit="saveSettings(event)" class="form-grid">
         <label class="field">Company Name (Printed on Stickers)<input id="set-name" value="${esc(s.company_name || '')}" /></label>
         <label class="field">Tagline<input id="set-tag" value="${esc(s.tagline || '')}" /></label>
-        <label class="field">Phone<input id="set-phone" value="${esc(s.phone || '')}" /></label>
-        <label class="field">Address<input id="set-addr" value="${esc(s.address || '')}" /></label>
+        <label class="field">Phone (10-digit mobile / 0 or 91 prefix)<input id="set-phone" type="tel" maxlength="16" placeholder="e.g. 9876543210 or +91 98765 43210" value="${esc(s.phone || '')}" /></label>
+        <label class="field">Email (Optional)<input id="set-email" type="email" placeholder="e.g. info@company.com" value="${esc(s.email || '')}" /></label>
+        <label class="field full">Address<input id="set-addr" value="${esc(s.address || '')}" /></label>
         <div class="full btn-row" style="justify-content:flex-end;"><button type="submit" class="btn btn-success">Save Settings</button></div>
       </form>
     </div>
@@ -2250,16 +2251,40 @@ async function setLanPin(e) {
   } catch (err) { toast(err.message, true); }
 }
 
+function validateClientPhone(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  if (!/^[0-9+\- ()]+$/.test(s)) throw new Error('Invalid phone number: only digits, spaces, +, -, () allowed.');
+  const digits = s.replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 12) {
+    throw new Error(`Invalid phone number (${digits.length} digits). Enter a valid 10-digit mobile (or 0/91 prefix).`);
+  }
+  if (/^(\d)\1+$/.test(digits)) throw new Error('Invalid phone number: all digits cannot be the same.');
+  if (digits.length === 11 && !digits.startsWith('0')) throw new Error('Invalid 11-digit phone number (use 10-digit mobile, 0-prefix, or 91-prefix).');
+  if (digits.length === 12 && !digits.startsWith('91')) throw new Error('Invalid 12-digit phone number (use 10-digit mobile or 91-prefix).');
+  return s;
+}
+
+function validateClientEmail(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  if (!/^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(s)) throw new Error('Invalid email address (e.g. name@company.com).');
+  return s;
+}
+
 async function saveSettings(e) {
   e.preventDefault();
   try {
+    const phone = validateClientPhone(document.getElementById('set-phone').value);
+    const email = validateClientEmail(document.getElementById('set-email')?.value || '');
     await api('/api/settings', {
       method: 'POST',
       body: JSON.stringify({
-        company_name: document.getElementById('set-name').value,
-        tagline: document.getElementById('set-tag').value,
-        phone: document.getElementById('set-phone').value,
-        address: document.getElementById('set-addr').value,
+        company_name: document.getElementById('set-name').value.trim(),
+        tagline: document.getElementById('set-tag').value.trim(),
+        phone,
+        email,
+        address: document.getElementById('set-addr').value.trim(),
       }),
     });
     toast('Settings saved!');
@@ -2300,13 +2325,21 @@ async function loadDemoData() {
 }
 
 async function resetAllData() {
-  if (!confirm('Are you sure? This will permanently delete ALL items, lots, movements & physical counts (download a Backup first!).')) return;
+  const check = prompt(
+    '⚠️ DANGER: This will permanently DELETE all Items, Lots, Pieces, Movements & Physical Counts!\n\n' +
+    'If you have NOT downloaded a JSON Backup yet, click Cancel and click "Download Full Backup (JSON)" first.\n\n' +
+    'Type DELETE in CAPITAL letters to confirm:'
+  );
+  if (check !== 'DELETE') {
+    if (check !== null) toast('Cancelled safely. Type DELETE to clear all data.');
+    return;
+  }
   try {
     await api('/api/reset-all', { method: 'POST', headers: { 'X-Confirm-Destructive': 'YES' }, body: '{}' });
     state.stickerQueue = [];
     saveStickerQueue();
     updateStickerBadges();
-    toast('All data cleared. Ready for fresh live entries!');
+    toast('All data cleared. Ready for fresh live entries (or Restore Backup).');
     await render();
   } catch (err) { toast(err.message, true); }
 }

@@ -69,6 +69,27 @@
   const nowIso = () => new Date().toISOString().slice(0, 19);
   const mcFor = (d) => MONTH_COLORS[String(parseInt(String(d || localToday()).split('-')[1] || '12', 10))] || MONTH_COLORS['12'];
 
+  function validatePhone(val) {
+    const s = String(val ?? '').trim();
+    if (!s) return '';
+    if (!/^[0-9+\- ()]+$/.test(s)) throw new Error('Invalid phone number: only digits, spaces, +, -, () are allowed.');
+    const digits = s.replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 12) {
+      throw new Error(`Invalid phone number (${digits.length} digits). Enter a valid 10-digit mobile or 10–12 digit number with 0/91 prefix.`);
+    }
+    if (/^(\d)\1+$/.test(digits)) throw new Error('Invalid phone number: all digits cannot be the same.');
+    if (digits.length === 11 && !digits.startsWith('0')) throw new Error('Invalid 11-digit phone number (use 10-digit mobile, 0-prefix, or 91-prefix).');
+    if (digits.length === 12 && !digits.startsWith('91')) throw new Error('Invalid 12-digit phone number (use 10-digit mobile or 91-prefix).');
+    return s;
+  }
+
+  function validateEmail(val) {
+    const s = String(val ?? '').trim();
+    if (!s) return '';
+    if (!/^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(s)) throw new Error('Invalid email address (e.g. name@company.com).');
+    return s;
+  }
+
   function parseIsoDate(val, label = 'Date', fallback = null) {
     if (val === undefined || val === null || String(val).trim() === '') {
       if (fallback !== null) return fallback;
@@ -980,7 +1001,17 @@
         });
         saveDb(db); return { ok: true, month, saved };
       }
-      if (path === '/api/settings') { db.settings = { ...db.settings, ...body }; saveDb(db); return { ok: true }; }
+      if (path === '/api/settings') {
+        const next = { ...db.settings };
+        Object.entries(body).forEach(([k, v]) => {
+          if (k === 'phone') next[k] = validatePhone(v);
+          else if (k === 'email') next[k] = validateEmail(v);
+          else next[k] = String(v ?? '');
+        });
+        db.settings = next;
+        saveDb(db);
+        return { ok: true };
+      }
       if (path === '/api/reset-all') { saveDb(freshDb(true)); return { ok: true }; }
       if (path === '/api/load-demo') {
         if (!db.items.length) {

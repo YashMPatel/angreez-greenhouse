@@ -101,6 +101,40 @@ def safe_round(val, digits=3):
     return round(float(val), digits)
 
 
+def validate_phone(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    allowed = set("0123456789+- ()")
+    if any(ch not in allowed for ch in s):
+        raise ValueError("Invalid phone number: only digits, spaces, +, -, () are allowed.")
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if len(digits) < 10 or len(digits) > 12:
+        raise ValueError(f"Invalid phone number ({len(digits)} digits). Enter a valid 10-digit mobile or 10–12 digit number with STD/91 code.")
+    if len(set(digits)) == 1:
+        raise ValueError("Invalid phone number: all digits cannot be the same.")
+    if len(digits) == 11 and not digits.startswith("0"):
+        raise ValueError("Invalid 11-digit phone number (use 10-digit mobile, 0-prefix, or 91-prefix 12-digit number).")
+    if len(digits) == 12 and not digits.startswith("91"):
+        raise ValueError("Invalid 12-digit phone number (use 10-digit mobile or 91-prefix number).")
+    return s
+
+
+def validate_email(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if " " in s or "@" not in s:
+        raise ValueError("Invalid email address.")
+    local, _, domain = s.partition("@")
+    if not local or not domain or "@" in domain or "." not in domain:
+        raise ValueError("Invalid email address (e.g. name@company.com).")
+    tld = domain.rsplit(".", 1)[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        raise ValueError("Invalid email domain.")
+    return s
+
+
 def parse_iso_date(val, field_name="Date", allow_empty=False, default=None):
     if val is None or str(val).strip() == "":
         if allow_empty:
@@ -1910,9 +1944,14 @@ class AppHandler(SimpleHTTPRequestHandler):
                     key = str(k).strip()
                     if key in SECRET_SETTING_KEYS or not key:
                         continue
+                    val = str(v)
+                    if key == "phone":
+                        val = validate_phone(val)
+                    elif key == "email":
+                        val = validate_email(val)
                     conn.execute(
                         "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (key, str(v)),
+                        (key, val),
                     )
                 conn.execute("COMMIT")
                 return self._send_json({"ok": True})
