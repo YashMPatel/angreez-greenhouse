@@ -1146,7 +1146,9 @@ window.UMAPATI_INITIAL_DATA = {"schema_version": 2, "exported_at": "2026-12-26T2
 
   function nextLotNo(db, wf, ltype, dt) {
     const ym = String(dt || localToday()).slice(0, 7).replace('-', '').slice(2);
-    const prefix = `${wf}-${ltype}-${ym}`;
+    const wfUp = String(wf || 'TD').trim().toUpperCase();
+    const ltUp = String(ltype || 'RM').trim().toUpperCase();
+    const prefix = wfUp === ltUp ? `${wfUp}-${ym}` : `${wfUp}-${ltUp}-${ym}`;
     db.counters[prefix] = (db.counters[prefix] || 0) + 1;
     return `${prefix}-${String(db.counters[prefix]).padStart(3, '0')}`;
   }
@@ -1790,6 +1792,95 @@ window.UMAPATI_INITIAL_DATA = {"schema_version": 2, "exported_at": "2026-12-26T2
         }
         saveDb(db); return enrichLot(db, lot);
       }
+      if (path === '/api/issue-to-process') {
+        const srcId = parseIntStrict(body.source_lot_id, 'Source Lot', { min: 1 });
+        const targetWf = String(body.target_workflow || '').trim().toUpperCase();
+        if (!['MFG', 'JOB', 'FAB'].includes(targetWf)) throw new Error('Target workflow must be MFG, JOB, or FAB.');
+        const issueDate = parseIsoDate(body.log_date, 'Issue Date', localToday());
+        const operator = String(body.operator_or_party || '').trim();
+        const docRef = String(body.doc_ref || '').trim();
+        let remarks = String(body.remarks || '').trim();
+        const pieceNos = Array.isArray(body.piece_nos) && body.piece_nos.length
+          ? [...new Set(body.piece_nos.map((p) => parseIntStrict(p, 'piece_no', { min: 1 })))].sort((a, b) => a - b)
+          : [];
+        let qty = parseFiniteNum(body.qty, 'Issue Quantity', { min: 0.001, allowNull: pieceNos.length > 0 });
+        const src = db.lots.find((x) => x.id === srcId);
+        if (!src || src.is_void) throw new Error('Source lot not found or voided.');
+        if (!Array.isArray(db.lot_pieces)) db.lot_pieces = [];
+
+        const selectedPieces = [];
+        if (pieceNos.length) {
+          pieceNos.forEach((pno) => {
+            const p = db.lot_pieces.find((x) => x.lot_id === srcId && x.piece_no === pno);
+            if (!p) throw new Error(`Piece #${pno} does not exist on source lot.`);
+            if (p.status !== 'IN_STOCK') throw new Error(`Piece #${pno} is already dispatched/issued.`);
+            selectedPieces.push(p);
+          });
+          if (qty === null) qty = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+        }
+        if (qty === null || qty <= 0) throw new Error('Issue Quantity must be > 0.');
+        if (qty > Number(src.available_qty) + 1e-6) throw new Error(`Insufficient balance in ${src.lot_number}. Available: ${src.available_qty}`);
+
+        const oldest = db.lots
+          .filter((x) => x.item_id === src.item_id && x.available_qty > 0 && !x.is_void)
+          .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id)[0];
+        if (oldest && oldest.id !== src.id) {
+          const reasonText = String(body.override_reason || '').trim() || remarks;
+          if (!body.fifo_override || !reasonText) {
+            throw new Error(`FIFO rule: older lot ${oldest.lot_number} (${oldest.received_date}, avail ${oldest.available_qty}) should be issued first, or tick 'Override FIFO' with a reason.`);
+          }
+          remarks = `[FIFO OVERRIDE (oldest: ${oldest.lot_number}): ${reasonText}] ${remarks}`.trim();
+        }
+
+        const stages = WORKFLOWS[targetWf].stages;
+        let targetStage = String(body.to_stage || (stages[1] || stages[0])).trim();
+        if (!stages.includes(targetStage) || ['Dispatched', 'Outward'].includes(targetStage)) targetStage = stages[1] || stages[0];
+
+        const wipLotNo = nextLotNo(db, targetWf, 'WIP', issueDate);
+        const mc = mcFor(issueDate);
+        src.available_qty = round3(Math.max(0, Number(src.available_qty) - qty));
+        src.is_open = (src.available_qty > 0 && src.available_qty < Number(src.initial_qty)) ? 1 : 0;
+
+        let outRem = `Issued to ${targetWf} WIP ${wipLotNo}`;
+        if (pieceNos.length) outRem = `[Pieces: ${formatPieceRanges(pieceNos)}] ${outRem}`;
+        if (remarks) outRem = `${outRem} | ${remarks}`;
+
+        const mid = ++db.seq.movements;
+        db.movements.push({
+          id: mid, movement_date: issueDate, lot_id: src.id, item_id: src.item_id, workflow: src.workflow,
+          direction: 'PROCESS_OUT', stage_from: src.stage, stage_to: `${targetWf}:${targetStage}`,
+          qty_in: 0, qty_out: qty, wastage_qty: 0, party_or_operator: operator, doc_ref: docRef, vehicle_no: '', remarks: outRem, created_at: n,
+        });
+        if (selectedPieces.length) {
+          selectedPieces.forEach((p) => {
+            p.status = 'DISPATCHED'; p.movement_id = mid; p.dispatched_date = issueDate;
+            p.party_name = operator || `${targetWf} WIP`; p.doc_ref = docRef || wipLotNo;
+          });
+          syncLotPackCountsFromPieces(db, src);
+        }
+        const wipLot = {
+          id: ++db.seq.lots, lot_number: wipLotNo, item_id: src.item_id, workflow: targetWf, lot_type: 'WIP', stage: targetStage,
+          received_date: issueDate, initial_qty: qty, available_qty: qty,
+          pack_unit: src.pack_unit || '', pack_qty_per: Number(src.pack_qty_per || 0), pack_count: 0, loose_qty: 0,
+          packing_info: String(body.packing_info || `From ${src.lot_number}`).trim(),
+          party_name: operator || 'In-House Workshop', bill_ref: docRef || src.lot_number,
+          rack_location: String(body.rack_location || src.rack_location || '').trim(),
+          specs: src.specs || '', color_hex: mc.hex, color_name: mc.name, is_open: 0, qc_status: 'QC_OK', is_void: 0,
+          parent_lot_id: src.id, notes: `Issued from ${src.lot_number} to ${targetWf}. ${remarks}`.trim(), created_at: n,
+        };
+        db.lots.push(wipLot);
+        db.movements.push({
+          id: ++db.seq.movements, movement_date: issueDate, lot_id: wipLot.id, item_id: src.item_id, workflow: targetWf,
+          direction: 'PROCESS_IN', stage_from: src.lot_number, stage_to: targetStage,
+          qty_in: qty, qty_out: 0, wastage_qty: 0, party_or_operator: operator || 'In-House Workshop', doc_ref: docRef || src.lot_number, vehicle_no: '', remarks: `Taken from ${src.lot_number} (no double stock)`, created_at: n,
+        });
+        db.process_logs.push({
+          id: ++db.seq.process_logs, log_date: issueDate, workflow: targetWf, lot_id: src.id, from_stage: src.stage, to_stage: targetStage,
+          input_qty: qty, output_qty: qty, wastage_qty: 0, operator_or_party: operator, doc_ref: docRef, output_lot_id: wipLot.id, remarks: `Issued to WIP ${wipLotNo}`, created_at: n,
+        });
+        saveDb(db);
+        return enrichLot(db, wipLot);
+      }
       if (path === '/api/process-move') {
         const lotId = parseIntStrict(body.lot_id, 'Source Lot', { min: 1 });
         const lot = db.lots.find((x) => x.id === lotId);
@@ -2237,21 +2328,23 @@ window.UMAPATI_INITIAL_DATA = {"schema_version": 2, "exported_at": "2026-12-26T2
         </section>
 
         <section id="ug-s6" class="ug-sec">
-          <h2>6. 5 Workflows (<code>5 Workflows</code> ટેબ)</h2>
+          <h2>6. 5 Workflows (<code>5 Workflows</code> ટેબ) — Zero Double Stock Flow</h2>
+          <p class="ug-note">✅ <strong>મહત્વનો નિયમ:</strong> નવો ખરીદેલો માલ <strong>ફક્ત ઉપરના <code>+ Inward</code> ટેબમાંથી જ</strong> દાખલ કરવો (Outward કે 5 Workflows માં અલગ Inward બટન નથી રાખ્યું જેથી ડબલ એન્ટ્રી ક્યારેય ન થાય!).</p>
           <table class="ug-mini">
             <tr><th>Code</th><th>નામ</th><th>ક્યારે વાપરવું (ઉદાહરણ)</th><th>Stages</th></tr>
             <tr><td><strong>TD</strong></td><td>Trading</td><td>સીધો ખરીદ-સ્ટોક-વેચાણ (Nets, GP Film, GI Wire, Bolts, Clips, Clamps)</td><td>Inward → Outward</td></tr>
             <tr><td><strong>MFG</strong></td><td>Manufacturing</td><td>કાચા માલમાંથી ઈન-હાઉસ પ્રોડક્શન</td><td>RM → Machine Work → FG → Dispatched</td></tr>
             <tr><td><strong>JOB</strong></td><td>Jobwork</td><td>બહાર jobworker ને પ્રક્રિયા માટે મોકલવું</td><td>RM → P-1 → P-2 → P-3 → Workshop (P-4) → FG</td></tr>
             <tr><td><strong>FAB</strong></td><td>Fabrication</td><td>GI Pipe / Sheet cutting, bending, welding</td><td>RM (Pipe) → P-1..P-4 → FG → Dispatched</td></tr>
-            <tr><td><strong>ASM</strong></td><td>Assembly</td><td>એક કરતાં વધુ RM/TD parts ભેગા કરી નવો Kit/FG બનાવવો</td><td>RM / Parts → Assembly → FG → Dispatched</td></tr>
+            <tr><td><strong>ASM</strong></td><td>Assembly</td><td>એક કરતાં વધુ RM/TDR parts ભેગા કરી નવો Kit/FG બનાવવો</td><td>RM / Parts → Assembly → FG → Dispatched</td></tr>
           </table>
           <div class="ug-demo">
-            <strong>📌 બે ખાસ બટનનો તફાવત:</strong>
+            <strong>📌 ત્રણ ખાસ બટનનો સ્પષ્ટ તફાવત:</strong>
             <ul>
-              <li><strong><code>→ Next Stage</code>:</strong> એ જ lot ને આગળના stage (દા.ત. Process-1 → Process-2) પર લઈ જાય છે.</li>
-              <li><strong><code>→ Make FG</code>:</strong> કાચા માલ (RM) માંથી <strong>નવો Finished Goods lot</strong> બનાવે છે! <em>Wastage પણ સાચી રીતે બાદ થાય છે</em> — દા.ત. <code>100 Kg</code> માંથી <code>60 Kg</code> વપરાયું + <code>15 Kg</code> wastage = <strong>કુલ <code>75 Kg</code> બાદ, <code>25 Kg</code> બાકી!</strong></li>
-              <li><strong>Assembly (<code>ASM</code>):</strong> એકથી વધુ component lots select કરીને 1 નવો FG lot બને છે (એક જ lot બે વાર ઉમેરાય તો total આપોઆપ સરવાળો થઈને check થાય છે).</li>
+              <li><strong><code>⇄ Take Stock into Process (WIP)</code> (MFG / JOB / FAB):</strong> ગોડાઉનમાં પડેલા હાલના <code>RM / TDR</code> lot માંથી (FIFO મુજબ!) qty <strong>બાદ</strong> કરીને એ જ qty નો <strong><code>WIP</code> Lot</strong> બનાવે છે — <strong>કુલ stock ડબલ નહીં થાય!</strong></li>
+              <li><strong><code>→ Next Stage</code>:</strong> એ જ WIP lot ને આગળના stage (દા.ત. Process-1 → Process-2) પર લઈ જાય છે.</li>
+              <li><strong><code>→ Make FG</code>:</strong> કાચા માલ/WIP માંથી <strong>નવો Finished Goods lot (<code>FG READY</code>)</strong> બનાવે છે! <em>Wastage પણ સાચી રીતે બાદ થાય છે</em> — દા.ત. <code>100 Kg</code> માંથી <code>60 Kg</code> વપરાયું + <code>15 Kg</code> wastage = <strong>કુલ <code>75 Kg</code> બાદ, <code>25 Kg</code> બાકી!</strong></li>
+              <li><strong><code>🧩 Assemble Multiple RM → New FG Lot</code> (<code>ASM</code>):</strong> એકથી વધુ component lots ભેગા કરી 1 નવો <code>FG READY</code> lot બને છે (એક જ lot બે વાર ઉમેરાય તો total આપોઆપ સરવાળો થઈને check થાય છે).</li>
             </ul>
           </div>
         </section>
@@ -2259,12 +2352,20 @@ window.UMAPATI_INITIAL_DATA = {"schema_version": 2, "exported_at": "2026-12-26T2
         <section id="ug-s7" class="ug-sec">
           <h2>7. A4 6-Sticker Printer (<code>A4 Stickers</code> ટેબ)</h2>
           <ol>
+            <li><strong>Sticker પરના સ્પષ્ટ રંગીન Badges &amp; સાફ Lot # (કોઈ duplicate <code>TD-TD</code> નહીં!):</strong>
+              <ul>
+                <li><span style="background:#e0f2fe; color:#075985; border:1px solid #0284c7; padding:1px 6px; border-radius:4px; font-weight:800;">TDR</span> = <strong>Trading Ready</strong> (Lot #: <code>TD-2612-001</code>) — સીધો વેચાણ/dispatch માટે!</li>
+                <li><span style="background:#fef3c7; color:#92400e; border:1px solid #d97706; padding:1px 6px; border-radius:4px; font-weight:800;">RM</span> = <strong>Raw Material</strong> (Lot #: <code>MFG-RM-2612-001</code>) — કાચો માલ!</li>
+                <li><span style="background:#f3e8ff; color:#5b21b6; border:1px solid #7c3aed; padding:1px 6px; border-radius:4px; font-weight:800;">WIP</span> = <strong>Work In Progress</strong> (Lot #: <code>FAB-WIP-2612-002</code>) — ચાલુ કામ!</li>
+                <li><span style="background:#dcfce7; color:#065f46; border:1px solid #059669; padding:1px 6px; border-radius:4px; font-weight:800;">FG READY</span> = <strong>Finished Goods</strong> (Lot #: <code>ASM-FG-2612-003</code>) — તૈયાર માલ!</li>
+              </ul>
+            </li>
             <li>કોઈપણ lot ની બાજુમાં <strong>🏷️</strong> દબાવો (અથવા <code>Pcs → Queue Remaining</code> દબાવો).</li>
             <li><strong>Start #</strong> (દા.ત. 1 થી 6 પ્રિન્ટ થઈ ગયા હોય તો આગળના માટે <code>7</code>) અને <strong>Copies</strong> પસંદ કરો.</li>
             <li><strong>અડધી વપરાયેલી A4 sheet ફરી વાપરવા:</strong> <code>Start at A4 Slot #</code> માં Slot <code>2..6</code> પસંદ કરો — ઉપરની ખાલી જગ્યા skip થઈ જશે!</li>
             <li>દરેક સ્ટીકર પર પીળી પટ્ટીમાં <strong><code>📦 1 Roll = 100 Mtr</code></strong> / <strong><code>1 Box = 5000 Nos</code></strong>, <strong>Code-39 Barcode</strong> (<code>LOT/1, /2, /3…</code>), અને <strong><code>☐ QC OK  ☐ OPEN  Rem: ____</code></strong> છપાશે.</li>
             <li><strong>Chrome Print Settings (1 વાર સેટ કરી લો):</strong> Paper Size = <strong><code>A4</code></strong> | Margins = <strong><code>Default</code></strong> | Scale = <strong><code>Default / 100%</code></strong> | Pages per sheet = <code>1</code>. <em>(હવે નીચેની row ક્યારેય નહીં કપાય અને ચારે બાજુ સરખી cutting જગ્યા રહેશે.)</em></li>
-            <li><strong>Barcode Scan નોટ:</strong> સાદો 1D Barcode માત્ર Lot/Piece ID (જેમ કે <code>TD-TD-2612-131/6</code>) બતાવે છે જેથી scanner gun ફાસ્ટ કામ કરે. Dispatch પછી જૂના કાગળ પર પેનથી <code>Rem:</code> લખવું અથવા નવું sticker reprint કરવું.</li>
+            <li><strong>Barcode Scan નોટ:</strong> સાદો 1D Barcode માત્ર Lot/Piece ID (જેમ કે <code>TD-2612-131/6</code>) બતાવે છે જેથી scanner gun ફાસ્ટ કામ કરે. Dispatch પછી જૂના કાગળ પર પેનથી <code>Rem:</code> લખવું અથવા નવું sticker reprint કરવું.</li>
             <li>Save as PDF કરતી વખતે file નું નામ આપોઆપ Lot # અને તારીખ પ્રમાણે set થઈ જશે!</li>
           </ol>
         </section>
@@ -2290,11 +2391,12 @@ window.UMAPATI_INITIAL_DATA = {"schema_version": 2, "exported_at": "2026-12-26T2
         </section>
 
         <section id="ug-s10" class="ug-sec">
-          <h2>10. LAN Security PIN અને Backup / Restore (<code>Settings</code> ટેબ)</h2>
+          <h2>10. LAN Security PIN, Validation &amp; Backup / Restore (<code>Settings</code> ટેબ)</h2>
           <ul>
+            <li><strong>Phone &amp; Email Check:</strong> 10-digit mobile (અથવા <code>0</code> / <code>91</code> prefix) અને સાચો email format ફરજિયાત check થાય છે — ખોટો નંબર/email save નહીં થાય.</li>
             <li><strong>LAN PIN Lock (PC Wi-Fi Server માટે):</strong> Settings માં 4+ અક્ષરનો PIN રાખી દો જેથી Wi-Fi પરનું કોઈ અજાણ્યું મોબાઈલ stock બદલી/delete ન કરી શકે.</li>
             <li><strong>રોજિંદો Backup નિયમ:</strong> દિવસ પૂરો થાય એટલે <strong><code>Download Full Backup (JSON)</code></strong> દબાવી ફાઈલ Google Drive / WhatsApp / Pen Drive માં રાખવી. (એમાં Items, Lots, Pieces, Movements, Process Logs અને Monthly Physical Counts બધું હોય છે!)</li>
-            <li><strong>Restore:</strong> બીજા PC/મોબાઈલમાં <strong><code>Restore Backup (JSON)</code></strong> કરવાથી પૂરેપૂરો data safe રીતે પાછો આવી જાય છે (ખોટી/તૂટેલી backup ફાઈલ હોય તો જૂનો data erase થતો નથી!).</li>
+            <li><strong><code>Clear All Data</code> &amp; <code>Load Initial Physical Stock</code>:</strong> <code>Clear All Data</code> કરવા માટે <strong><code>DELETE</code></strong> લખીને confirm કરવું પડે છે — Backup વગર પછી કરેલા ફેરફારો recover નથી થતા! <code>Load Initial Physical Stock</code> ફક્ત મૂળ 10-sheet snapshot જ reload કરે છે.</li>
           </ul>
         </section>
 
@@ -2738,19 +2840,26 @@ function renderStickerCard(slot) {
     ? `<div style="font-size:9.5px; color:#065f46; font-weight:800;">In Stock #${esc(lot.in_stock_ranges)} (${lot.pieces_in_stock}/${lot.pieces_total})</div>`
     : '';
 
+  const ltLabel = { RM: 'RM', WIP: 'WIP', FG: 'FG READY', TD: 'TDR' }[lot.lot_type] || lot.lot_type;
+  const ltStyle = {
+    RM: 'border-color:#d97706; color:#92400e; background:#fef3c7;',
+    WIP: 'border-color:#7c3aed; color:#5b21b6; background:#f3e8ff;',
+    FG: 'border-color:#059669; color:#065f46; background:#dcfce7;',
+    TD: 'border-color:#0284c7; color:#075985; background:#e0f2fe;',
+  }[lot.lot_type] || `border-color:${wf.color}; color:${wf.color};`;
   return `
     <div class="stk-cell">
     <div class="lot-sticker">
       <div class="stk-bar" style="background:${mc.hex}; color:${mc.text};">
-        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:68%;">${esc(company)}</span>
-        <span>${esc(wf.short.toUpperCase())} • ${esc(mc.name.toUpperCase())}</span>
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:64%;">${esc(company)}</span>
+        <span>${esc(wf.label.toUpperCase())} • ${esc(mc.name.toUpperCase())}</span>
       </div>
       <div class="stk-body">
         <div class="stk-lot-row">
           <span class="stk-lot-no">${esc(displayLotNo)}</span>
           <span style="display:inline-flex; gap:4px; align-items:center;">
             ${packPill ? `<span class="stk-pill" style="background:#0f172a; color:#fff; border-color:#0f172a;">${esc(packPill)}</span>` : ''}
-            <span class="stk-pill" style="border-color:${wf.color}; color:${wf.color};">${isFG ? 'FG READY' : esc(lot.lot_type)}</span>
+            <span class="stk-pill" style="${ltStyle}">${esc(ltLabel)}</span>
           </span>
         </div>
         <div class="stk-item">
@@ -3018,7 +3127,7 @@ function renderInward() {
     `<option value="${it.id}" data-wf="${esc(it.default_workflow)}" data-cat="${esc(it.category)}" data-unit="${esc(it.unit)}" data-alt="${esc(it.alt_unit)}" data-factor="${esc(it.alt_factor || 1)}" data-rack="${esc(it.rack_default)}" data-specs="${esc(it.specs)}">${esc(it.sku)} — ${esc(it.name)} (${esc(it.unit)})</option>`
   ).join('');
   const wfOptions = Object.values(state.meta.workflows).map((w) =>
-    `<option value="${w.code}">${esc(w.label)} (${w.code})</option>`
+    `<option value="${w.code}" ${w.code === 'TD' ? 'selected' : ''}>${esc(w.label)} (${w.code})</option>`
   ).join('');
   const packOpts = `<option value="">— Optional —</option>` + PACK_UNITS.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
   const mc = monthColor(state.meta.today);
@@ -3231,9 +3340,8 @@ function renderOutward() {
       <div class="card-header">
         <div>
           <h2>- FIFO Outward / Dispatch / Edit Physical Lots (${filtered.length})</h2>
-          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). Use <strong>Edit</strong> to adjust physical stock, packing details, or void a wrong lot.</p>
+          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). Use <strong>Edit</strong> to adjust physical stock, packing details, or void a wrong lot. <em>(To add new stock, use the top <strong>+ Inward</strong> tab.)</em></p>
         </div>
-        <button class="btn btn-secondary btn-sm" onclick="navigate('inward')">+ New Inward</button>
       </div>
       <div class="filter-bar">
         <input id="out-search" placeholder="Search Lot, SKU, Item, Rack, Packing..." oninput="filterTableRows('out-table', this.value)" />
@@ -3719,14 +3827,15 @@ function renderWorkflows(logs) {
         </div>
         <div class="btn-row">
           ${wf.code === 'ASM' ? `<button class="btn btn-success" onclick="openAssemblyModal()">🧩 Assemble Multiple RM → New FG Lot</button>` : ''}
-          <button class="btn btn-secondary btn-sm" onclick="navigate('inward')">+ Inward Lot</button>
+          ${['MFG', 'JOB', 'FAB'].includes(wf.code) ? `<button class="btn btn-success" onclick="openIssueToProcessModal('${wf.code}')">⇄ Take Stock into Process (WIP)</button>` : ''}
         </div>
       </div>
+      ${wf.code === 'TD' ? `<div class="info-bar" style="margin-bottom:12px;">💡 <strong>Trading (TD)</strong> items go directly from top <strong>+ Inward</strong> → <strong>- Outward</strong> (no production conversion). To move existing TD/RM stock into production, open <strong>MFG</strong>, <strong>JOB</strong>, <strong>FAB</strong>, or <strong>ASM</strong>.</div>` : ''}
       <div class="pipeline-strip">${pipeline}</div>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Lot No.</th><th>Item</th><th>Current Stage</th><th class="right">Qty</th><th>Date</th><th>Action</th></tr></thead>
-          <tbody>${lotRows || `<tr><td colspan="6" class="center muted">No active lots in ${esc(wf.label)}. Click "+ Inward Lot" to start.</td></tr>`}</tbody>
+          <tbody>${lotRows || `<tr><td colspan="6" class="center muted">No active lots in ${esc(wf.label)}. ${['MFG', 'JOB', 'FAB'].includes(wf.code) ? 'Click "⇄ Take Stock into Process (WIP)" above to move existing Godown stock here without double entry.' : (wf.code === 'ASM' ? 'Click "🧩 Assemble Multiple RM → New FG Lot" above to build from existing stock.' : 'New purchases are entered only from the top "+ Inward" tab.')}</td></tr>`}</tbody>
         </table>
       </div>
     </div>
@@ -3786,6 +3895,110 @@ async function submitProcessMove(e, lotId) {
     });
     closeModal();
     toast('Lot stage updated!');
+    await render();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ---------------- ISSUE EXISTING GODOWN STOCK TO PROCESS (ZERO DOUBLE STOCK) ----------------
+function openIssueToProcessModal(targetWf) {
+  const wf = wfMeta(targetWf);
+  const availLots = state.lots
+    .filter((l) => l.available_qty > 0 && !l.is_void && l.lot_type !== 'FG' && l.lot_type !== 'WIP')
+    .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id);
+  const allAvail = availLots.length ? availLots : state.lots.filter((l) => l.available_qty > 0 && !l.is_void);
+  const lotOpts = allAvail.map((l) =>
+    `<option value="${l.id}" data-avail="${l.available_qty}" data-unit="${esc(l.unit)}" data-item="${l.item_id}">${esc(l.lot_number)} — ${esc(l.item_name)} (Avail ${fmtQty(l.available_qty)} ${esc(l.unit)} · ${l.lot_type === 'TD' ? 'TDR' : l.lot_type})</option>`
+  ).join('');
+  const stageOpts = wf.stages.filter((s) => !['Dispatched', 'Outward', 'FG'].includes(s) && s !== wf.stages[0])
+    .map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <small class="muted">${esc(wf.label)} (${esc(targetWf)})</small>
+        <h3>⇄ Take Existing Stock into ${esc(wf.label)} (WIP)</h3>
+        <div class="muted">Moves qty from Godown RM/TDR lot → new <strong>WIP</strong> lot (zero double stock!).</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
+    </div>
+    ${allAvail.length === 0 ? `<div class="info-bar">No available stock lots in the Godown yet. Enter purchases in the top <strong>+ Inward</strong> tab first.</div>` : `
+    <form onsubmit="submitIssueToProcess(event, '${esc(targetWf)}')" class="form-grid">
+      <label class="field full">Source Godown Lot (FIFO Sorted) *
+        <select id="ip-src" required onchange="onIssueSrcChange()">${lotOpts}</select>
+      </label>
+      <div id="ip-fifo-warn" class="full info-bar hidden" style="background:#fef3c7; border-color:#f59e0b; color:#92400e; margin:0;"></div>
+      <label class="field">Start at Stage *<select id="ip-stage">${stageOpts}</select></label>
+      <label class="field">Date *<input id="ip-date" type="date" required value="${state.meta.today}" /></label>
+      <label class="field">Qty to Take * <small id="ip-avail-hint" class="muted" style="display:inline"></small>
+        <input id="ip-qty" type="number" step="0.001" min="0.001" required placeholder="e.g. 50" />
+      </label>
+      <label class="field">Operator / Jobworker / Workshop<input id="ip-op" placeholder="Name / Machine / Party" /></label>
+      <label class="field">Challan / Jobcard #<input id="ip-doc" placeholder="Optional" /></label>
+      <label class="field">Location / Rack<input id="ip-rack" placeholder="Optional" /></label>
+      <div id="ip-override-box" class="full hidden" style="background:#fffbeb; border:1px solid #fcd34d; border-radius:9px; padding:10px;">
+        <label style="display:flex; align-items:center; gap:8px; font-weight:800; color:#92400e; cursor:pointer; margin-bottom:6px;">
+          <input id="ip-fifo-ov" type="checkbox" style="width:auto;" /> Override FIFO (use this newer lot instead of oldest)
+        </label>
+        <input id="ip-fifo-reason" placeholder="Required reason" />
+      </div>
+      <label class="field full">Remarks<input id="ip-rem" placeholder="Optional note" /></label>
+      <div class="full btn-row" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-success">Move to ${esc(targetWf)} WIP &amp; Queue Sticker</button>
+      </div>
+    </form>`}
+  `);
+  if (allAvail.length) onIssueSrcChange();
+}
+
+function onIssueSrcChange() {
+  const sel = document.getElementById('ip-src');
+  const opt = sel && sel.options[sel.selectedIndex];
+  if (!opt) return;
+  const avail = Number(opt.dataset.avail || 0);
+  const unit = opt.dataset.unit || '';
+  const itemId = Number(opt.dataset.item || 0);
+  const lotId = Number(opt.value || 0);
+  const hint = document.getElementById('ip-avail-hint');
+  if (hint) hint.textContent = `(Max ${fmtQty(avail)} ${unit})`;
+  const qtyEl = document.getElementById('ip-qty');
+  if (qtyEl) { qtyEl.max = String(avail); }
+  const oldest = oldestLotMap()[itemId];
+  const warn = document.getElementById('ip-fifo-warn');
+  const ov = document.getElementById('ip-override-box');
+  const needsOv = oldest && oldest.id !== lotId;
+  if (warn) {
+    warn.classList.toggle('hidden', !needsOv);
+    if (needsOv) warn.innerHTML = `⚠️ <strong>FIFO Alert:</strong> Older lot <code>${esc(oldest.lot_number)}</code> (${fmtDate(oldest.received_date)}, Avail ${fmtQty(oldest.available_qty)} ${esc(unit)}) is still in stock.`;
+  }
+  if (ov) ov.classList.toggle('hidden', !needsOv);
+}
+
+async function submitIssueToProcess(e, targetWf) {
+  e.preventDefault();
+  const payload = {
+    source_lot_id: Number(document.getElementById('ip-src').value),
+    target_workflow: targetWf,
+    to_stage: document.getElementById('ip-stage').value,
+    log_date: document.getElementById('ip-date').value,
+    qty: Number(document.getElementById('ip-qty').value),
+    operator_or_party: document.getElementById('ip-op').value,
+    doc_ref: document.getElementById('ip-doc').value,
+    rack_location: document.getElementById('ip-rack').value,
+    remarks: document.getElementById('ip-rem').value,
+  };
+  const ov = document.getElementById('ip-fifo-ov');
+  if (ov && ov.checked) {
+    payload.fifo_override = true;
+    payload.override_reason = (document.getElementById('ip-fifo-reason')?.value || '').trim();
+  }
+  try {
+    const wipLot = await api('/api/issue-to-process', { method: 'POST', body: JSON.stringify(payload) });
+    closeModal();
+    addLotToStickerQueue(wipLot, 1);
+    toast(`Created WIP Lot ${wipLot.lot_number} (no double stock)!`);
     await render();
   } catch (err) {
     toast(err.message, true);

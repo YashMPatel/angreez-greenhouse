@@ -162,7 +162,9 @@
 
   function nextLotNo(db, wf, ltype, dt) {
     const ym = String(dt || localToday()).slice(0, 7).replace('-', '').slice(2);
-    const prefix = `${wf}-${ltype}-${ym}`;
+    const wfUp = String(wf || 'TD').trim().toUpperCase();
+    const ltUp = String(ltype || 'RM').trim().toUpperCase();
+    const prefix = wfUp === ltUp ? `${wfUp}-${ym}` : `${wfUp}-${ltUp}-${ym}`;
     db.counters[prefix] = (db.counters[prefix] || 0) + 1;
     return `${prefix}-${String(db.counters[prefix]).padStart(3, '0')}`;
   }
@@ -805,6 +807,95 @@
           syncLotPackCountsFromPieces(db, lot);
         }
         saveDb(db); return enrichLot(db, lot);
+      }
+      if (path === '/api/issue-to-process') {
+        const srcId = parseIntStrict(body.source_lot_id, 'Source Lot', { min: 1 });
+        const targetWf = String(body.target_workflow || '').trim().toUpperCase();
+        if (!['MFG', 'JOB', 'FAB'].includes(targetWf)) throw new Error('Target workflow must be MFG, JOB, or FAB.');
+        const issueDate = parseIsoDate(body.log_date, 'Issue Date', localToday());
+        const operator = String(body.operator_or_party || '').trim();
+        const docRef = String(body.doc_ref || '').trim();
+        let remarks = String(body.remarks || '').trim();
+        const pieceNos = Array.isArray(body.piece_nos) && body.piece_nos.length
+          ? [...new Set(body.piece_nos.map((p) => parseIntStrict(p, 'piece_no', { min: 1 })))].sort((a, b) => a - b)
+          : [];
+        let qty = parseFiniteNum(body.qty, 'Issue Quantity', { min: 0.001, allowNull: pieceNos.length > 0 });
+        const src = db.lots.find((x) => x.id === srcId);
+        if (!src || src.is_void) throw new Error('Source lot not found or voided.');
+        if (!Array.isArray(db.lot_pieces)) db.lot_pieces = [];
+
+        const selectedPieces = [];
+        if (pieceNos.length) {
+          pieceNos.forEach((pno) => {
+            const p = db.lot_pieces.find((x) => x.lot_id === srcId && x.piece_no === pno);
+            if (!p) throw new Error(`Piece #${pno} does not exist on source lot.`);
+            if (p.status !== 'IN_STOCK') throw new Error(`Piece #${pno} is already dispatched/issued.`);
+            selectedPieces.push(p);
+          });
+          if (qty === null) qty = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+        }
+        if (qty === null || qty <= 0) throw new Error('Issue Quantity must be > 0.');
+        if (qty > Number(src.available_qty) + 1e-6) throw new Error(`Insufficient balance in ${src.lot_number}. Available: ${src.available_qty}`);
+
+        const oldest = db.lots
+          .filter((x) => x.item_id === src.item_id && x.available_qty > 0 && !x.is_void)
+          .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id)[0];
+        if (oldest && oldest.id !== src.id) {
+          const reasonText = String(body.override_reason || '').trim() || remarks;
+          if (!body.fifo_override || !reasonText) {
+            throw new Error(`FIFO rule: older lot ${oldest.lot_number} (${oldest.received_date}, avail ${oldest.available_qty}) should be issued first, or tick 'Override FIFO' with a reason.`);
+          }
+          remarks = `[FIFO OVERRIDE (oldest: ${oldest.lot_number}): ${reasonText}] ${remarks}`.trim();
+        }
+
+        const stages = WORKFLOWS[targetWf].stages;
+        let targetStage = String(body.to_stage || (stages[1] || stages[0])).trim();
+        if (!stages.includes(targetStage) || ['Dispatched', 'Outward'].includes(targetStage)) targetStage = stages[1] || stages[0];
+
+        const wipLotNo = nextLotNo(db, targetWf, 'WIP', issueDate);
+        const mc = mcFor(issueDate);
+        src.available_qty = round3(Math.max(0, Number(src.available_qty) - qty));
+        src.is_open = (src.available_qty > 0 && src.available_qty < Number(src.initial_qty)) ? 1 : 0;
+
+        let outRem = `Issued to ${targetWf} WIP ${wipLotNo}`;
+        if (pieceNos.length) outRem = `[Pieces: ${formatPieceRanges(pieceNos)}] ${outRem}`;
+        if (remarks) outRem = `${outRem} | ${remarks}`;
+
+        const mid = ++db.seq.movements;
+        db.movements.push({
+          id: mid, movement_date: issueDate, lot_id: src.id, item_id: src.item_id, workflow: src.workflow,
+          direction: 'PROCESS_OUT', stage_from: src.stage, stage_to: `${targetWf}:${targetStage}`,
+          qty_in: 0, qty_out: qty, wastage_qty: 0, party_or_operator: operator, doc_ref: docRef, vehicle_no: '', remarks: outRem, created_at: n,
+        });
+        if (selectedPieces.length) {
+          selectedPieces.forEach((p) => {
+            p.status = 'DISPATCHED'; p.movement_id = mid; p.dispatched_date = issueDate;
+            p.party_name = operator || `${targetWf} WIP`; p.doc_ref = docRef || wipLotNo;
+          });
+          syncLotPackCountsFromPieces(db, src);
+        }
+        const wipLot = {
+          id: ++db.seq.lots, lot_number: wipLotNo, item_id: src.item_id, workflow: targetWf, lot_type: 'WIP', stage: targetStage,
+          received_date: issueDate, initial_qty: qty, available_qty: qty,
+          pack_unit: src.pack_unit || '', pack_qty_per: Number(src.pack_qty_per || 0), pack_count: 0, loose_qty: 0,
+          packing_info: String(body.packing_info || `From ${src.lot_number}`).trim(),
+          party_name: operator || 'In-House Workshop', bill_ref: docRef || src.lot_number,
+          rack_location: String(body.rack_location || src.rack_location || '').trim(),
+          specs: src.specs || '', color_hex: mc.hex, color_name: mc.name, is_open: 0, qc_status: 'QC_OK', is_void: 0,
+          parent_lot_id: src.id, notes: `Issued from ${src.lot_number} to ${targetWf}. ${remarks}`.trim(), created_at: n,
+        };
+        db.lots.push(wipLot);
+        db.movements.push({
+          id: ++db.seq.movements, movement_date: issueDate, lot_id: wipLot.id, item_id: src.item_id, workflow: targetWf,
+          direction: 'PROCESS_IN', stage_from: src.lot_number, stage_to: targetStage,
+          qty_in: qty, qty_out: 0, wastage_qty: 0, party_or_operator: operator || 'In-House Workshop', doc_ref: docRef || src.lot_number, vehicle_no: '', remarks: `Taken from ${src.lot_number} (no double stock)`, created_at: n,
+        });
+        db.process_logs.push({
+          id: ++db.seq.process_logs, log_date: issueDate, workflow: targetWf, lot_id: src.id, from_stage: src.stage, to_stage: targetStage,
+          input_qty: qty, output_qty: qty, wastage_qty: 0, operator_or_party: operator, doc_ref: docRef, output_lot_id: wipLot.id, remarks: `Issued to WIP ${wipLotNo}`, created_at: n,
+        });
+        saveDb(db);
+        return enrichLot(db, wipLot);
       }
       if (path === '/api/process-move') {
         const lotId = parseIntStrict(body.lot_id, 'Source Lot', { min: 1 });

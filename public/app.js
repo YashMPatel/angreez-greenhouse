@@ -372,19 +372,26 @@ function renderStickerCard(slot) {
     ? `<div style="font-size:9.5px; color:#065f46; font-weight:800;">In Stock #${esc(lot.in_stock_ranges)} (${lot.pieces_in_stock}/${lot.pieces_total})</div>`
     : '';
 
+  const ltLabel = { RM: 'RM', WIP: 'WIP', FG: 'FG READY', TD: 'TDR' }[lot.lot_type] || lot.lot_type;
+  const ltStyle = {
+    RM: 'border-color:#d97706; color:#92400e; background:#fef3c7;',
+    WIP: 'border-color:#7c3aed; color:#5b21b6; background:#f3e8ff;',
+    FG: 'border-color:#059669; color:#065f46; background:#dcfce7;',
+    TD: 'border-color:#0284c7; color:#075985; background:#e0f2fe;',
+  }[lot.lot_type] || `border-color:${wf.color}; color:${wf.color};`;
   return `
     <div class="stk-cell">
     <div class="lot-sticker">
       <div class="stk-bar" style="background:${mc.hex}; color:${mc.text};">
-        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:68%;">${esc(company)}</span>
-        <span>${esc(wf.short.toUpperCase())} • ${esc(mc.name.toUpperCase())}</span>
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:64%;">${esc(company)}</span>
+        <span>${esc(wf.label.toUpperCase())} • ${esc(mc.name.toUpperCase())}</span>
       </div>
       <div class="stk-body">
         <div class="stk-lot-row">
           <span class="stk-lot-no">${esc(displayLotNo)}</span>
           <span style="display:inline-flex; gap:4px; align-items:center;">
             ${packPill ? `<span class="stk-pill" style="background:#0f172a; color:#fff; border-color:#0f172a;">${esc(packPill)}</span>` : ''}
-            <span class="stk-pill" style="border-color:${wf.color}; color:${wf.color};">${isFG ? 'FG READY' : esc(lot.lot_type)}</span>
+            <span class="stk-pill" style="${ltStyle}">${esc(ltLabel)}</span>
           </span>
         </div>
         <div class="stk-item">
@@ -652,7 +659,7 @@ function renderInward() {
     `<option value="${it.id}" data-wf="${esc(it.default_workflow)}" data-cat="${esc(it.category)}" data-unit="${esc(it.unit)}" data-alt="${esc(it.alt_unit)}" data-factor="${esc(it.alt_factor || 1)}" data-rack="${esc(it.rack_default)}" data-specs="${esc(it.specs)}">${esc(it.sku)} — ${esc(it.name)} (${esc(it.unit)})</option>`
   ).join('');
   const wfOptions = Object.values(state.meta.workflows).map((w) =>
-    `<option value="${w.code}">${esc(w.label)} (${w.code})</option>`
+    `<option value="${w.code}" ${w.code === 'TD' ? 'selected' : ''}>${esc(w.label)} (${w.code})</option>`
   ).join('');
   const packOpts = `<option value="">— Optional —</option>` + PACK_UNITS.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('');
   const mc = monthColor(state.meta.today);
@@ -865,9 +872,8 @@ function renderOutward() {
       <div class="card-header">
         <div>
           <h2>- FIFO Outward / Dispatch / Edit Physical Lots (${filtered.length})</h2>
-          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). Use <strong>Edit</strong> to adjust physical stock, packing details, or void a wrong lot.</p>
+          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). Use <strong>Edit</strong> to adjust physical stock, packing details, or void a wrong lot. <em>(To add new stock, use the top <strong>+ Inward</strong> tab.)</em></p>
         </div>
-        <button class="btn btn-secondary btn-sm" onclick="navigate('inward')">+ New Inward</button>
       </div>
       <div class="filter-bar">
         <input id="out-search" placeholder="Search Lot, SKU, Item, Rack, Packing..." oninput="filterTableRows('out-table', this.value)" />
@@ -1353,14 +1359,15 @@ function renderWorkflows(logs) {
         </div>
         <div class="btn-row">
           ${wf.code === 'ASM' ? `<button class="btn btn-success" onclick="openAssemblyModal()">🧩 Assemble Multiple RM → New FG Lot</button>` : ''}
-          <button class="btn btn-secondary btn-sm" onclick="navigate('inward')">+ Inward Lot</button>
+          ${['MFG', 'JOB', 'FAB'].includes(wf.code) ? `<button class="btn btn-success" onclick="openIssueToProcessModal('${wf.code}')">⇄ Take Stock into Process (WIP)</button>` : ''}
         </div>
       </div>
+      ${wf.code === 'TD' ? `<div class="info-bar" style="margin-bottom:12px;">💡 <strong>Trading (TD)</strong> items go directly from top <strong>+ Inward</strong> → <strong>- Outward</strong> (no production conversion). To move existing TD/RM stock into production, open <strong>MFG</strong>, <strong>JOB</strong>, <strong>FAB</strong>, or <strong>ASM</strong>.</div>` : ''}
       <div class="pipeline-strip">${pipeline}</div>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Lot No.</th><th>Item</th><th>Current Stage</th><th class="right">Qty</th><th>Date</th><th>Action</th></tr></thead>
-          <tbody>${lotRows || `<tr><td colspan="6" class="center muted">No active lots in ${esc(wf.label)}. Click "+ Inward Lot" to start.</td></tr>`}</tbody>
+          <tbody>${lotRows || `<tr><td colspan="6" class="center muted">No active lots in ${esc(wf.label)}. ${['MFG', 'JOB', 'FAB'].includes(wf.code) ? 'Click "⇄ Take Stock into Process (WIP)" above to move existing Godown stock here without double entry.' : (wf.code === 'ASM' ? 'Click "🧩 Assemble Multiple RM → New FG Lot" above to build from existing stock.' : 'New purchases are entered only from the top "+ Inward" tab.')}</td></tr>`}</tbody>
         </table>
       </div>
     </div>
@@ -1420,6 +1427,110 @@ async function submitProcessMove(e, lotId) {
     });
     closeModal();
     toast('Lot stage updated!');
+    await render();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// ---------------- ISSUE EXISTING GODOWN STOCK TO PROCESS (ZERO DOUBLE STOCK) ----------------
+function openIssueToProcessModal(targetWf) {
+  const wf = wfMeta(targetWf);
+  const availLots = state.lots
+    .filter((l) => l.available_qty > 0 && !l.is_void && l.lot_type !== 'FG' && l.lot_type !== 'WIP')
+    .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id);
+  const allAvail = availLots.length ? availLots : state.lots.filter((l) => l.available_qty > 0 && !l.is_void);
+  const lotOpts = allAvail.map((l) =>
+    `<option value="${l.id}" data-avail="${l.available_qty}" data-unit="${esc(l.unit)}" data-item="${l.item_id}">${esc(l.lot_number)} — ${esc(l.item_name)} (Avail ${fmtQty(l.available_qty)} ${esc(l.unit)} · ${l.lot_type === 'TD' ? 'TDR' : l.lot_type})</option>`
+  ).join('');
+  const stageOpts = wf.stages.filter((s) => !['Dispatched', 'Outward', 'FG'].includes(s) && s !== wf.stages[0])
+    .map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <small class="muted">${esc(wf.label)} (${esc(targetWf)})</small>
+        <h3>⇄ Take Existing Stock into ${esc(wf.label)} (WIP)</h3>
+        <div class="muted">Moves qty from Godown RM/TDR lot → new <strong>WIP</strong> lot (zero double stock!).</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
+    </div>
+    ${allAvail.length === 0 ? `<div class="info-bar">No available stock lots in the Godown yet. Enter purchases in the top <strong>+ Inward</strong> tab first.</div>` : `
+    <form onsubmit="submitIssueToProcess(event, '${esc(targetWf)}')" class="form-grid">
+      <label class="field full">Source Godown Lot (FIFO Sorted) *
+        <select id="ip-src" required onchange="onIssueSrcChange()">${lotOpts}</select>
+      </label>
+      <div id="ip-fifo-warn" class="full info-bar hidden" style="background:#fef3c7; border-color:#f59e0b; color:#92400e; margin:0;"></div>
+      <label class="field">Start at Stage *<select id="ip-stage">${stageOpts}</select></label>
+      <label class="field">Date *<input id="ip-date" type="date" required value="${state.meta.today}" /></label>
+      <label class="field">Qty to Take * <small id="ip-avail-hint" class="muted" style="display:inline"></small>
+        <input id="ip-qty" type="number" step="0.001" min="0.001" required placeholder="e.g. 50" />
+      </label>
+      <label class="field">Operator / Jobworker / Workshop<input id="ip-op" placeholder="Name / Machine / Party" /></label>
+      <label class="field">Challan / Jobcard #<input id="ip-doc" placeholder="Optional" /></label>
+      <label class="field">Location / Rack<input id="ip-rack" placeholder="Optional" /></label>
+      <div id="ip-override-box" class="full hidden" style="background:#fffbeb; border:1px solid #fcd34d; border-radius:9px; padding:10px;">
+        <label style="display:flex; align-items:center; gap:8px; font-weight:800; color:#92400e; cursor:pointer; margin-bottom:6px;">
+          <input id="ip-fifo-ov" type="checkbox" style="width:auto;" /> Override FIFO (use this newer lot instead of oldest)
+        </label>
+        <input id="ip-fifo-reason" placeholder="Required reason" />
+      </div>
+      <label class="field full">Remarks<input id="ip-rem" placeholder="Optional note" /></label>
+      <div class="full btn-row" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-success">Move to ${esc(targetWf)} WIP &amp; Queue Sticker</button>
+      </div>
+    </form>`}
+  `);
+  if (allAvail.length) onIssueSrcChange();
+}
+
+function onIssueSrcChange() {
+  const sel = document.getElementById('ip-src');
+  const opt = sel && sel.options[sel.selectedIndex];
+  if (!opt) return;
+  const avail = Number(opt.dataset.avail || 0);
+  const unit = opt.dataset.unit || '';
+  const itemId = Number(opt.dataset.item || 0);
+  const lotId = Number(opt.value || 0);
+  const hint = document.getElementById('ip-avail-hint');
+  if (hint) hint.textContent = `(Max ${fmtQty(avail)} ${unit})`;
+  const qtyEl = document.getElementById('ip-qty');
+  if (qtyEl) { qtyEl.max = String(avail); }
+  const oldest = oldestLotMap()[itemId];
+  const warn = document.getElementById('ip-fifo-warn');
+  const ov = document.getElementById('ip-override-box');
+  const needsOv = oldest && oldest.id !== lotId;
+  if (warn) {
+    warn.classList.toggle('hidden', !needsOv);
+    if (needsOv) warn.innerHTML = `⚠️ <strong>FIFO Alert:</strong> Older lot <code>${esc(oldest.lot_number)}</code> (${fmtDate(oldest.received_date)}, Avail ${fmtQty(oldest.available_qty)} ${esc(unit)}) is still in stock.`;
+  }
+  if (ov) ov.classList.toggle('hidden', !needsOv);
+}
+
+async function submitIssueToProcess(e, targetWf) {
+  e.preventDefault();
+  const payload = {
+    source_lot_id: Number(document.getElementById('ip-src').value),
+    target_workflow: targetWf,
+    to_stage: document.getElementById('ip-stage').value,
+    log_date: document.getElementById('ip-date').value,
+    qty: Number(document.getElementById('ip-qty').value),
+    operator_or_party: document.getElementById('ip-op').value,
+    doc_ref: document.getElementById('ip-doc').value,
+    rack_location: document.getElementById('ip-rack').value,
+    remarks: document.getElementById('ip-rem').value,
+  };
+  const ov = document.getElementById('ip-fifo-ov');
+  if (ov && ov.checked) {
+    payload.fifo_override = true;
+    payload.override_reason = (document.getElementById('ip-fifo-reason')?.value || '').trim();
+  }
+  try {
+    const wipLot = await api('/api/issue-to-process', { method: 'POST', body: JSON.stringify(payload) });
+    closeModal();
+    addLotToStickerQueue(wipLot, 1);
+    toast(`Created WIP Lot ${wipLot.lot_number} (no double stock)!`);
     await render();
   } catch (err) {
     toast(err.message, true);

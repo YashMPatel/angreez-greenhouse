@@ -130,21 +130,23 @@
         </section>
 
         <section id="ug-s6" class="ug-sec">
-          <h2>6. 5 Workflows (<code>5 Workflows</code> ટેબ)</h2>
+          <h2>6. 5 Workflows (<code>5 Workflows</code> ટેબ) — Zero Double Stock Flow</h2>
+          <p class="ug-note">✅ <strong>મહત્વનો નિયમ:</strong> નવો ખરીદેલો માલ <strong>ફક્ત ઉપરના <code>+ Inward</code> ટેબમાંથી જ</strong> દાખલ કરવો (Outward કે 5 Workflows માં અલગ Inward બટન નથી રાખ્યું જેથી ડબલ એન્ટ્રી ક્યારેય ન થાય!).</p>
           <table class="ug-mini">
             <tr><th>Code</th><th>નામ</th><th>ક્યારે વાપરવું (ઉદાહરણ)</th><th>Stages</th></tr>
             <tr><td><strong>TD</strong></td><td>Trading</td><td>સીધો ખરીદ-સ્ટોક-વેચાણ (Nets, GP Film, GI Wire, Bolts, Clips, Clamps)</td><td>Inward → Outward</td></tr>
             <tr><td><strong>MFG</strong></td><td>Manufacturing</td><td>કાચા માલમાંથી ઈન-હાઉસ પ્રોડક્શન</td><td>RM → Machine Work → FG → Dispatched</td></tr>
             <tr><td><strong>JOB</strong></td><td>Jobwork</td><td>બહાર jobworker ને પ્રક્રિયા માટે મોકલવું</td><td>RM → P-1 → P-2 → P-3 → Workshop (P-4) → FG</td></tr>
             <tr><td><strong>FAB</strong></td><td>Fabrication</td><td>GI Pipe / Sheet cutting, bending, welding</td><td>RM (Pipe) → P-1..P-4 → FG → Dispatched</td></tr>
-            <tr><td><strong>ASM</strong></td><td>Assembly</td><td>એક કરતાં વધુ RM/TD parts ભેગા કરી નવો Kit/FG બનાવવો</td><td>RM / Parts → Assembly → FG → Dispatched</td></tr>
+            <tr><td><strong>ASM</strong></td><td>Assembly</td><td>એક કરતાં વધુ RM/TDR parts ભેગા કરી નવો Kit/FG બનાવવો</td><td>RM / Parts → Assembly → FG → Dispatched</td></tr>
           </table>
           <div class="ug-demo">
-            <strong>📌 બે ખાસ બટનનો તફાવત:</strong>
+            <strong>📌 ત્રણ ખાસ બટનનો સ્પષ્ટ તફાવત:</strong>
             <ul>
-              <li><strong><code>→ Next Stage</code>:</strong> એ જ lot ને આગળના stage (દા.ત. Process-1 → Process-2) પર લઈ જાય છે.</li>
-              <li><strong><code>→ Make FG</code>:</strong> કાચા માલ (RM) માંથી <strong>નવો Finished Goods lot</strong> બનાવે છે! <em>Wastage પણ સાચી રીતે બાદ થાય છે</em> — દા.ત. <code>100 Kg</code> માંથી <code>60 Kg</code> વપરાયું + <code>15 Kg</code> wastage = <strong>કુલ <code>75 Kg</code> બાદ, <code>25 Kg</code> બાકી!</strong></li>
-              <li><strong>Assembly (<code>ASM</code>):</strong> એકથી વધુ component lots select કરીને 1 નવો FG lot બને છે (એક જ lot બે વાર ઉમેરાય તો total આપોઆપ સરવાળો થઈને check થાય છે).</li>
+              <li><strong><code>⇄ Take Stock into Process (WIP)</code> (MFG / JOB / FAB):</strong> ગોડાઉનમાં પડેલા હાલના <code>RM / TDR</code> lot માંથી (FIFO મુજબ!) qty <strong>બાદ</strong> કરીને એ જ qty નો <strong><code>WIP</code> Lot</strong> બનાવે છે — <strong>કુલ stock ડબલ નહીં થાય!</strong></li>
+              <li><strong><code>→ Next Stage</code>:</strong> એ જ WIP lot ને આગળના stage (દા.ત. Process-1 → Process-2) પર લઈ જાય છે.</li>
+              <li><strong><code>→ Make FG</code>:</strong> કાચા માલ/WIP માંથી <strong>નવો Finished Goods lot (<code>FG READY</code>)</strong> બનાવે છે! <em>Wastage પણ સાચી રીતે બાદ થાય છે</em> — દા.ત. <code>100 Kg</code> માંથી <code>60 Kg</code> વપરાયું + <code>15 Kg</code> wastage = <strong>કુલ <code>75 Kg</code> બાદ, <code>25 Kg</code> બાકી!</strong></li>
+              <li><strong><code>🧩 Assemble Multiple RM → New FG Lot</code> (<code>ASM</code>):</strong> એકથી વધુ component lots ભેગા કરી 1 નવો <code>FG READY</code> lot બને છે (એક જ lot બે વાર ઉમેરાય તો total આપોઆપ સરવાળો થઈને check થાય છે).</li>
             </ul>
           </div>
         </section>
@@ -152,12 +154,20 @@
         <section id="ug-s7" class="ug-sec">
           <h2>7. A4 6-Sticker Printer (<code>A4 Stickers</code> ટેબ)</h2>
           <ol>
+            <li><strong>Sticker પરના સ્પષ્ટ રંગીન Badges &amp; સાફ Lot # (કોઈ duplicate <code>TD-TD</code> નહીં!):</strong>
+              <ul>
+                <li><span style="background:#e0f2fe; color:#075985; border:1px solid #0284c7; padding:1px 6px; border-radius:4px; font-weight:800;">TDR</span> = <strong>Trading Ready</strong> (Lot #: <code>TD-2612-001</code>) — સીધો વેચાણ/dispatch માટે!</li>
+                <li><span style="background:#fef3c7; color:#92400e; border:1px solid #d97706; padding:1px 6px; border-radius:4px; font-weight:800;">RM</span> = <strong>Raw Material</strong> (Lot #: <code>MFG-RM-2612-001</code>) — કાચો માલ!</li>
+                <li><span style="background:#f3e8ff; color:#5b21b6; border:1px solid #7c3aed; padding:1px 6px; border-radius:4px; font-weight:800;">WIP</span> = <strong>Work In Progress</strong> (Lot #: <code>FAB-WIP-2612-002</code>) — ચાલુ કામ!</li>
+                <li><span style="background:#dcfce7; color:#065f46; border:1px solid #059669; padding:1px 6px; border-radius:4px; font-weight:800;">FG READY</span> = <strong>Finished Goods</strong> (Lot #: <code>ASM-FG-2612-003</code>) — તૈયાર માલ!</li>
+              </ul>
+            </li>
             <li>કોઈપણ lot ની બાજુમાં <strong>🏷️</strong> દબાવો (અથવા <code>Pcs → Queue Remaining</code> દબાવો).</li>
             <li><strong>Start #</strong> (દા.ત. 1 થી 6 પ્રિન્ટ થઈ ગયા હોય તો આગળના માટે <code>7</code>) અને <strong>Copies</strong> પસંદ કરો.</li>
             <li><strong>અડધી વપરાયેલી A4 sheet ફરી વાપરવા:</strong> <code>Start at A4 Slot #</code> માં Slot <code>2..6</code> પસંદ કરો — ઉપરની ખાલી જગ્યા skip થઈ જશે!</li>
             <li>દરેક સ્ટીકર પર પીળી પટ્ટીમાં <strong><code>📦 1 Roll = 100 Mtr</code></strong> / <strong><code>1 Box = 5000 Nos</code></strong>, <strong>Code-39 Barcode</strong> (<code>LOT/1, /2, /3…</code>), અને <strong><code>☐ QC OK  ☐ OPEN  Rem: ____</code></strong> છપાશે.</li>
             <li><strong>Chrome Print Settings (1 વાર સેટ કરી લો):</strong> Paper Size = <strong><code>A4</code></strong> | Margins = <strong><code>Default</code></strong> | Scale = <strong><code>Default / 100%</code></strong> | Pages per sheet = <code>1</code>. <em>(હવે નીચેની row ક્યારેય નહીં કપાય અને ચારે બાજુ સરખી cutting જગ્યા રહેશે.)</em></li>
-            <li><strong>Barcode Scan નોટ:</strong> સાદો 1D Barcode માત્ર Lot/Piece ID (જેમ કે <code>TD-TD-2612-131/6</code>) બતાવે છે જેથી scanner gun ફાસ્ટ કામ કરે. Dispatch પછી જૂના કાગળ પર પેનથી <code>Rem:</code> લખવું અથવા નવું sticker reprint કરવું.</li>
+            <li><strong>Barcode Scan નોટ:</strong> સાદો 1D Barcode માત્ર Lot/Piece ID (જેમ કે <code>TD-2612-131/6</code>) બતાવે છે જેથી scanner gun ફાસ્ટ કામ કરે. Dispatch પછી જૂના કાગળ પર પેનથી <code>Rem:</code> લખવું અથવા નવું sticker reprint કરવું.</li>
             <li>Save as PDF કરતી વખતે file નું નામ આપોઆપ Lot # અને તારીખ પ્રમાણે set થઈ જશે!</li>
           </ol>
         </section>
@@ -183,11 +193,12 @@
         </section>
 
         <section id="ug-s10" class="ug-sec">
-          <h2>10. LAN Security PIN અને Backup / Restore (<code>Settings</code> ટેબ)</h2>
+          <h2>10. LAN Security PIN, Validation &amp; Backup / Restore (<code>Settings</code> ટેબ)</h2>
           <ul>
+            <li><strong>Phone &amp; Email Check:</strong> 10-digit mobile (અથવા <code>0</code> / <code>91</code> prefix) અને સાચો email format ફરજિયાત check થાય છે — ખોટો નંબર/email save નહીં થાય.</li>
             <li><strong>LAN PIN Lock (PC Wi-Fi Server માટે):</strong> Settings માં 4+ અક્ષરનો PIN રાખી દો જેથી Wi-Fi પરનું કોઈ અજાણ્યું મોબાઈલ stock બદલી/delete ન કરી શકે.</li>
             <li><strong>રોજિંદો Backup નિયમ:</strong> દિવસ પૂરો થાય એટલે <strong><code>Download Full Backup (JSON)</code></strong> દબાવી ફાઈલ Google Drive / WhatsApp / Pen Drive માં રાખવી. (એમાં Items, Lots, Pieces, Movements, Process Logs અને Monthly Physical Counts બધું હોય છે!)</li>
-            <li><strong>Restore:</strong> બીજા PC/મોબાઈલમાં <strong><code>Restore Backup (JSON)</code></strong> કરવાથી પૂરેપૂરો data safe રીતે પાછો આવી જાય છે (ખોટી/તૂટેલી backup ફાઈલ હોય તો જૂનો data erase થતો નથી!).</li>
+            <li><strong><code>Clear All Data</code> &amp; <code>Load Initial Physical Stock</code>:</strong> <code>Clear All Data</code> કરવા માટે <strong><code>DELETE</code></strong> લખીને confirm કરવું પડે છે — Backup વગર પછી કરેલા ફેરફારો recover નથી થતા! <code>Load Initial Physical Stock</code> ફક્ત મૂળ 10-sheet snapshot જ reload કરે છે.</li>
           </ul>
         </section>
 

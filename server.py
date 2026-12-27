@@ -448,7 +448,9 @@ def next_lot_number(conn, workflow, lot_type="RM", dt_str=None):
             ym = datetime.now().strftime("%y%m")
     else:
         ym = datetime.now().strftime("%y%m")
-    prefix = f"{workflow}-{lot_type}-{ym}"
+    wf_up = str(workflow or "TD").strip().upper()
+    lt_up = str(lot_type or "RM").strip().upper()
+    prefix = f"{wf_up}-{ym}" if wf_up == lt_up else f"{wf_up}-{lt_up}-{ym}"
     row = conn.execute("SELECT last_num FROM counters WHERE prefix=?", (prefix,)).fetchone()
     num = (row["last_num"] + 1) if row else 1
     conn.execute(
@@ -1575,6 +1577,140 @@ class AppHandler(SimpleHTTPRequestHandler):
                 ).fetchone())
                 _attach_piece_summaries(conn, [updated])
                 return self._send_json(updated)
+
+            if path == "/api/issue-to-process":
+                source_lot_id = parse_int(body.get("source_lot_id"), "Source Lot", min_val=1)
+                target_wf = str(body.get("target_workflow") or "").strip().upper()
+                if target_wf not in ("MFG", "JOB", "FAB"):
+                    raise ValueError("Target workflow must be MFG, JOB, or FAB.")
+                issue_date = parse_iso_date(body.get("log_date"), "Issue Date", default=date.today().isoformat())
+                operator = str(body.get("operator_or_party") or "").strip()
+                doc_ref = str(body.get("doc_ref") or "").strip()
+                remarks = str(body.get("remarks") or "").strip()
+                fifo_override = bool(body.get("fifo_override"))
+                override_reason = str(body.get("override_reason") or "").strip()
+                raw_piece_nos = body.get("piece_nos")
+                piece_nos = sorted({parse_int(p, "piece_no", min_val=1) for p in raw_piece_nos}) if isinstance(raw_piece_nos, list) and raw_piece_nos else []
+                qty = parse_finite_float(body.get("qty"), "Issue Quantity", min_val=0.001, allow_none=bool(piece_nos))
+
+                conn.execute("BEGIN IMMEDIATE")
+                src = conn.execute("SELECT * FROM lots WHERE id=?", (source_lot_id,)).fetchone()
+                if not src or src["is_void"]:
+                    conn.execute("ROLLBACK")
+                    raise ValueError("Source lot not found or voided.")
+
+                selected_pieces = []
+                if piece_nos:
+                    placeholders = ",".join("?" for _ in piece_nos)
+                    found = conn.execute(
+                        f"SELECT * FROM lot_pieces WHERE lot_id=? AND piece_no IN ({placeholders}) ORDER BY piece_no ASC",
+                        [source_lot_id, *piece_nos],
+                    ).fetchall()
+                    if len(found) != len(piece_nos):
+                        conn.execute("ROLLBACK")
+                        raise ValueError("One or more selected pieces do not exist on source lot.")
+                    already_out = [r["piece_no"] for r in found if r["status"] != "IN_STOCK"]
+                    if already_out:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Piece(s) already dispatched/issued: {_format_piece_ranges(already_out)}")
+                    selected_pieces = found
+                    if qty is None:
+                        qty = safe_round(sum(float(r["qty"] or 0) for r in found))
+                if qty is None or qty <= 0:
+                    conn.execute("ROLLBACK")
+                    raise ValueError("Issue Quantity must be > 0.")
+                if qty > float(src["available_qty"]) + 1e-6:
+                    conn.execute("ROLLBACK")
+                    raise ValueError(f"Insufficient balance in {src['lot_number']}. Available: {src['available_qty']}")
+
+                # FIFO check on source item
+                oldest = conn.execute(
+                    """SELECT id, lot_number, received_date, available_qty FROM lots
+                       WHERE item_id=? AND available_qty > 0 AND is_void = 0
+                       ORDER BY received_date ASC, id ASC LIMIT 1""",
+                    (src["item_id"],),
+                ).fetchone()
+                if oldest and oldest["id"] != src["id"]:
+                    reason_text = override_reason or remarks
+                    if not fifo_override or not reason_text:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(
+                            f"FIFO rule: older lot {oldest['lot_number']} ({oldest['received_date']}, avail {oldest['available_qty']}) "
+                            f"should be issued first, or tick 'Override FIFO' with a reason."
+                        )
+                    remarks = f"[FIFO OVERRIDE (oldest: {oldest['lot_number']}): {reason_text}] {remarks}".strip()
+
+                target_stages = WORKFLOWS[target_wf]["stages"]
+                target_stage = str(body.get("to_stage") or (target_stages[1] if len(target_stages) > 1 else target_stages[0])).strip()
+                if target_stage not in target_stages or target_stage in ("Dispatched", "Outward"):
+                    target_stage = target_stages[1] if len(target_stages) > 1 else target_stages[0]
+
+                wip_lot_no = next_lot_number(conn, target_wf, "WIP", issue_date)
+                mc_hex, mc_name, _ = month_color_for(issue_date)
+                src_new_avail = safe_round(max(0.0, float(src["available_qty"]) - qty))
+                src_is_open = 1 if (0 < src_new_avail < float(src["initial_qty"])) else 0
+                conn.execute("UPDATE lots SET available_qty=?, is_open=? WHERE id=?", (src_new_avail, src_is_open, source_lot_id))
+
+                out_rem = f"Issued to {target_wf} WIP {wip_lot_no}"
+                if piece_nos:
+                    out_rem = f"[Pieces: {_format_piece_ranges(piece_nos)}] {out_rem}"
+                if remarks:
+                    out_rem = f"{out_rem} | {remarks}"
+
+                mcur = conn.execute(
+                    """INSERT INTO movements (movement_date, lot_id, item_id, workflow, direction, stage_from, stage_to,
+                       qty_in, qty_out, wastage_qty, party_or_operator, doc_ref, remarks, created_at)
+                       VALUES (?, ?, ?, ?, 'PROCESS_OUT', ?, ?, 0, ?, 0, ?, ?, ?, ?)""",
+                    (issue_date, source_lot_id, src["item_id"], src["workflow"], src["stage"], f"{target_wf}:{target_stage}", qty, operator, doc_ref, out_rem, now),
+                )
+                if selected_pieces:
+                    mid = mcur.lastrowid
+                    placeholders = ",".join("?" for _ in piece_nos)
+                    conn.execute(
+                        f"""UPDATE lot_pieces SET status='DISPATCHED', movement_id=?, dispatched_date=?, party_name=?, doc_ref=?
+                            WHERE lot_id=? AND piece_no IN ({placeholders})""",
+                        [mid, issue_date, operator or f"{target_wf} WIP", doc_ref or wip_lot_no, source_lot_id, *piece_nos],
+                    )
+                    _sync_lot_pack_counts_from_pieces(conn, source_lot_id)
+
+                wcur = conn.execute(
+                    """INSERT INTO lots (lot_number, item_id, workflow, lot_type, stage, received_date,
+                       initial_qty, available_qty, pack_unit, pack_qty_per, pack_count, loose_qty, packing_info,
+                       party_name, bill_ref, rack_location, specs, color_hex, color_name, is_open, qc_status, is_void,
+                       parent_lot_id, notes, created_at)
+                       VALUES (?, ?, ?, 'WIP', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0, 'QC_OK', 0, ?, ?, ?)""",
+                    (
+                        wip_lot_no, src["item_id"], target_wf, target_stage, issue_date, qty, qty,
+                        src["pack_unit"], src["pack_qty_per"],
+                        str(body.get("packing_info") or f"From {src['lot_number']}").strip(),
+                        operator or "In-House Workshop",
+                        doc_ref or src["lot_number"],
+                        str(body.get("rack_location") or src["rack_location"] or "").strip(),
+                        src["specs"], mc_hex, mc_name, source_lot_id,
+                        f"Issued from {src['lot_number']} to {target_wf}. {remarks}".strip(),
+                        now,
+                    ),
+                )
+                wip_lot_id = wcur.lastrowid
+                conn.execute(
+                    """INSERT INTO movements (movement_date, lot_id, item_id, workflow, direction, stage_from, stage_to,
+                       qty_in, qty_out, wastage_qty, party_or_operator, doc_ref, remarks, created_at)
+                       VALUES (?, ?, ?, ?, 'PROCESS_IN', ?, ?, ?, 0, 0, ?, ?, ?, ?)""",
+                    (issue_date, wip_lot_id, src["item_id"], target_wf, src["lot_number"], target_stage, qty, operator or "In-House Workshop", doc_ref or src["lot_number"], f"Taken from {src['lot_number']} (no double stock)", now),
+                )
+                conn.execute(
+                    """INSERT INTO process_logs (log_date, workflow, lot_id, from_stage, to_stage, input_qty, output_qty,
+                       wastage_qty, operator_or_party, doc_ref, output_lot_id, remarks, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
+                    (issue_date, target_wf, source_lot_id, src["stage"], target_stage, qty, qty, operator, doc_ref, wip_lot_id, f"Issued to WIP {wip_lot_no}", now),
+                )
+                conn.execute("COMMIT")
+                wip_lot = dict(conn.execute(
+                    "SELECT l.*, i.sku, i.name as item_name, i.unit, i.alt_unit, i.alt_factor FROM lots l JOIN items i ON i.id=l.item_id WHERE l.id=?",
+                    (wip_lot_id,),
+                ).fetchone())
+                _attach_piece_summaries(conn, [wip_lot])
+                return self._send_json(wip_lot, 201)
 
             if path == "/api/process-move":
                 lot_id = parse_int(body.get("lot_id"), "Source Lot", min_val=1)
