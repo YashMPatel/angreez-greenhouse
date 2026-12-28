@@ -292,6 +292,17 @@ function addLotToStickerQueue(lot, copies = 1) {
   if (!lot) return;
   const existing = state.stickerQueue.find((x) => x.lot.id === lot.id);
   if (existing) {
+    if (Array.isArray(existing.pieceNos) && existing.pieceNos.length) {
+      existing.pieceNos = null;
+      existing.pieceQtyMap = null;
+      existing.copies = copies;
+      existing.startNo = 1;
+      existing.lot = lot;
+      saveStickerQueue();
+      updateStickerBadges();
+      toast(`Switched ${lot.lot_number} to normal ×${copies} copies (cleared exact piece selection).`);
+      return;
+    }
     existing.copies += copies;
     existing.lot = lot;
   } else {
@@ -927,16 +938,17 @@ function renderChallanRegister() {
     return `
       <tr>
         <td style="white-space:nowrap;">${fmtDate(c.challan_date)}</td>
-        <td class="mono">${esc(c.challan_no)}</td>
+        <td class="mono">${esc(c.challan_no)}${c.is_cancelled ? '<br><span class="badge b-bad">CANCELLED</span>' : ''}</td>
         <td><strong>${esc(c.party_name)}</strong>${c.site_or_address ? `<br><small class="muted">${esc(c.site_or_address)}</small>` : ''}</td>
-        <td style="min-width:250px; font-size:12px;">${summary || '<span class="muted">—</span>'}</td>
+        <td style="min-width:250px; font-size:12px; ${c.is_cancelled ? 'opacity:0.55; text-decoration:line-through;' : ''}">${summary || '<span class="muted">—</span>'}</td>
         <td class="center">${c.total_items} item${c.total_items === 1 ? '' : 's'}${c.total_packs > 0 ? `<br><small class="muted">${c.total_packs} pcs/box</small>` : ''}${c.total_gross_wt > 0 ? `<br><small class="muted">${fmtQty(c.total_gross_wt)} Kg</small>` : ''}</td>
         <td><small>${esc(c.vehicle_no || '—')}${c.lr_no ? `<br>LR: ${esc(c.lr_no)}` : ''}${c.driver_name ? `<br>${esc(c.driver_name)}` : ''}</small></td>
-        <td>${c.invoice_ref ? `<span class="badge b-ok">${esc(c.invoice_ref)}</span>` : '<span class="badge b-warn">Pending</span>'}<br><button class="btn btn-secondary btn-sm" style="margin-top:4px; padding:2px 7px; font-size:11px;" onclick="editChallanInvoice(${c.id})">${c.invoice_ref ? 'Edit Inv' : '+ Inv #'}</button></td>
+        <td>${c.invoice_ref ? `<span class="badge b-ok">${esc(c.invoice_ref)}</span>` : '<span class="badge b-warn">Pending</span>'}${!c.is_cancelled ? `<br><button class="btn btn-secondary btn-sm" style="margin-top:4px; padding:2px 7px; font-size:11px;" onclick="editChallanInvoice(${c.id})">${c.invoice_ref ? 'Edit Inv' : '+ Inv #'}</button>` : ''}</td>
         <td>
           <div class="btn-row" style="flex-wrap:nowrap;">
             <button class="btn btn-primary btn-sm" onclick="printChallan(${c.id})">🖨️ PDF</button>
             <button class="btn btn-secondary btn-sm" onclick="exportSingleChallanCSV(${c.id})">CSV</button>
+            ${!c.is_cancelled ? `<button class="btn btn-danger btn-sm" onclick="cancelChallan(${c.id}, '${esc(c.challan_no)}')">Cancel</button>` : ''}
           </div>
         </td>
       </tr>
@@ -957,7 +969,7 @@ function renderChallanRegister() {
       <div class="filter-bar">
         <label style="font-size:12px; font-weight:700; display:flex; align-items:center; gap:4px;">From <input type="date" value="${esc(state.challanFrom)}" style="width:auto;" onchange="state.challanFrom=this.value; render()" /></label>
         <label style="font-size:12px; font-weight:700; display:flex; align-items:center; gap:4px;">To <input type="date" value="${esc(state.challanTo)}" style="width:auto;" onchange="state.challanTo=this.value; render()" /></label>
-        <input placeholder="Search Challan #, Party, Item, Vehicle, Invoice..." value="${esc(state.challanQ)}" oninput="clearTimeout(window._chQ); window._chQ=setTimeout(()=>{state.challanQ=this.value; render();}, 300);" />
+        <input id="dc-search-q" placeholder="Search Challan #, Party, Item, Vehicle, Invoice..." value="${esc(state.challanQ)}" oninput="onChallanSearchInput(this)" />
         ${(state.challanFrom || state.challanTo || state.challanQ) ? `<button class="btn btn-secondary btn-sm" onclick="state.challanFrom=''; state.challanTo=''; state.challanQ=''; render()">Clear</button>` : ''}
       </div>
       <div class="table-wrap">
@@ -968,6 +980,31 @@ function renderChallanRegister() {
       </div>
     </div>
   `;
+}
+
+function onChallanSearchInput(el) {
+  const val = el.value;
+  clearTimeout(window._chQ);
+  window._chQ = setTimeout(async () => {
+    const pos = el.selectionStart ?? val.length;
+    state.challanQ = val;
+    await render();
+    const inp = document.getElementById('dc-search-q');
+    if (inp) {
+      inp.focus();
+      try { inp.setSelectionRange(pos, pos); } catch {}
+    }
+  }, 280);
+}
+
+async function cancelChallan(id, no) {
+  const reason = prompt(`Cancel Challan ${no}?\nAll items & pieces will be restored back to stock with a ledger audit entry.\n\nEnter reason:`);
+  if (!reason || !reason.trim()) return;
+  try {
+    await api(`/api/challans/${id}/cancel`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) });
+    toast(`Cancelled ${no}. Stock & pieces restored!`);
+    await render();
+  } catch (err) { toast(err.message, true); }
 }
 
 async function openCreateChallanModal() {
@@ -1126,8 +1163,8 @@ function renderChallanLines() {
           <label class="field" style="font-size:11.5px;">Item / Lot #${idx + 1}
             <select onchange="onChallanLineLotChange(${idx}, this.value)">${opts}</select>
           </label>
-          <label class="field" style="font-size:11.5px;">Qty (${esc(lot.unit)})
-            <input id="dc-qty-${idx}" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required value="${esc(ln.qty)}" placeholder="Qty" oninput="window._chDraftLines[${idx}].qty=this.value; updateChallanTotals()" />
+          <label class="field" style="font-size:11.5px;">Qty (${esc(lot.unit)})${ln.piece_nos.length ? ' 🔒' : ''}
+            <input id="dc-qty-${idx}" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required ${ln.piece_nos.length ? 'readonly' : ''} style="${ln.piece_nos.length ? 'background:#f1f5f9;' : ''}" value="${esc(ln.qty)}" placeholder="Qty" oninput="window._chDraftLines[${idx}].qty=this.value; updateChallanTotals()" />
           </label>
           <label class="field" style="font-size:11.5px;">Gross Wt (Kg)
             <input type="number" step="0.01" min="0" value="${esc(ln.gross_weight)}" placeholder="Opt." oninput="window._chDraftLines[${idx}].gross_weight=this.value; updateChallanTotals()" />
@@ -1406,13 +1443,14 @@ function syncOutwardPieceUI() {
   const sumEl = document.getElementById('om-piece-summary');
   if (sel.size > 0) {
     const r = Math.round(sum * 1000) / 1000;
-    if (qtyEl) qtyEl.value = String(r);
+    if (qtyEl) { qtyEl.value = String(r); qtyEl.readOnly = true; qtyEl.style.background = '#f1f5f9'; }
     if (sumEl) {
       const rem = pieces.filter((p) => p.status === 'IN_STOCK' && !sel.has(p.piece_no)).map((p) => p.piece_no);
-      sumEl.innerHTML = `<strong style="color:#0f172a;">Dispatching: #${esc(formatPieceRanges([...sel]))}</strong> (${sel.size} pcs = <strong>${fmtQty(r)}</strong>) &nbsp;·&nbsp; <span style="color:#065f46;">Will Remain: #${esc(formatPieceRanges(rem) || 'None')}</span>`;
+      sumEl.innerHTML = `<strong style="color:#0f172a;">Dispatching: #${esc(formatPieceRanges([...sel]))}</strong> (${sel.size} pcs = <strong>${fmtQty(r)}</strong> 🔒) &nbsp;·&nbsp; <span style="color:#065f46;">Will Remain: #${esc(formatPieceRanges(rem) || 'None')}</span>`;
     }
-  } else if (sumEl) {
-    sumEl.textContent = 'Tap pieces above (or leave blank to dispatch custom partial qty).';
+  } else {
+    if (qtyEl) { qtyEl.readOnly = false; qtyEl.style.background = ''; }
+    if (sumEl) sumEl.textContent = 'Tap pieces above (or leave blank to dispatch custom partial qty).';
   }
 }
 
@@ -1608,8 +1646,8 @@ function openEditLotModal(lotId) {
     </div>
     <form onsubmit="submitEditLot(event, ${lot.id})" class="form-grid">
       <label class="field">Stock Date *<input id="el-date" type="date" required value="${esc(lot.received_date)}" /></label>
-      <label class="field">Physical Qty (${esc(lot.unit)}) <small class="muted" style="display:inline">Current: ${fmtQty(lot.available_qty)}</small>
-        <input id="el-qty" type="number" step="0.001" min="0" required value="${esc(lot.available_qty)}" />
+      <label class="field">Physical Qty (${esc(lot.unit)}) <small class="muted" style="display:inline">${lot.is_void ? 'VOIDED (locked)' : `Current: ${fmtQty(lot.available_qty)}`}</small>
+        <input id="el-qty" type="number" step="0.001" min="0" required ${lot.is_void ? 'disabled' : ''} value="${esc(lot.available_qty)}" />
       </label>
       <label class="field full">Adjustment Reason (Auto-logged in Ledger if Qty changes)
         <input id="el-reason" placeholder="e.g. Physical recount on 26-12-2026" />
@@ -2005,6 +2043,7 @@ async function submitConvertFG(e, lotId) {
     closeModal();
     if (res.fg_lot) addLotToStickerQueue(res.fg_lot, 1);
     else toast('FG Lot created!');
+    if (res.piece_sync_warning) toast('⚠️ Source lot has numbered pieces — check & update Pcs checklist.', true);
     await render();
   } catch (err) {
     toast(err.message, true);
@@ -2340,7 +2379,7 @@ function renderMonthly() {
           <p>Opening + Inward (+) − Outward (−) = Book Closing · Physical counts are <strong>saved permanently</strong> per month (${counted}/${state.monthlyRows.length} entered) <span id="pc-save-status" style="color:#059669; font-weight:700;">${esc(state.physicalSaveState)}</span></p>
         </div>
         <div class="btn-row">
-          <input type="month" value="${esc(state.monthlyMonth)}" style="width:auto;" onchange="state.monthlyMonth=this.value; render()" />
+          <input type="month" value="${esc(state.monthlyMonth)}" style="width:auto;" onchange="changeMonthlyMonth(this.value)" />
           <button class="btn btn-success btn-sm" onclick="saveAllPhysicalCounts()">💾 Save Counts</button>
           <button class="btn btn-secondary btn-sm" onclick="exportMonthlyCSV()">Download CSV</button>
           <button class="btn btn-primary btn-sm" onclick="printMonthlyStatement()">🖨️ Print A4 Sheet</button>
@@ -2378,6 +2417,15 @@ function updatePhysCount(itemId, closing, val) {
   if (st) st.textContent = '• Saving...';
   clearTimeout(_pcSaveTimer);
   _pcSaveTimer = setTimeout(() => saveAllPhysicalCounts(true), 700);
+}
+
+async function changeMonthlyMonth(newMonth) {
+  clearTimeout(_pcSaveTimer);
+  if (Object.keys(state.physicalDirty).length) {
+    await saveAllPhysicalCounts(true);
+  }
+  state.monthlyMonth = newMonth;
+  await render();
 }
 
 async function saveAllPhysicalCounts(silent = false) {

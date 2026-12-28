@@ -1,4 +1,4 @@
-const CACHE = 'umapati-erp-v13';
+const CACHE = 'umapati-erp-v14';
 const ASSETS = ['./', './index.html', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {

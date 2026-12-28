@@ -441,6 +441,7 @@
         total_items: parseIntStrict(c.total_items ?? 0, 'challan.total_items', { min: 0, def: 0 }),
         total_packs: parseIntStrict(c.total_packs ?? 0, 'challan.total_packs', { min: 0, def: 0 }),
         total_gross_wt: parseFiniteNum(c.total_gross_wt ?? 0, 'challan.total_gross_wt', { min: 0, def: 0 }),
+        is_cancelled: c.is_cancelled ? 1 : 0,
         created_at: String(c.created_at || nowIso()),
       };
     });
@@ -842,7 +843,11 @@
             if (p.status !== 'IN_STOCK') throw new Error(`Piece #${pno} is already dispatched.`);
             selectedPieces.push(p);
           });
-          if (qty === null) qty = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+          const pieceSum = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+          if (qty === null) qty = pieceSum;
+          else if (Math.abs(qty - pieceSum) > 0.05) {
+            throw new Error(`Selected pieces total ${pieceSum}, which does not match qty ${qty}. Clear piece selection for partial qty, or dispatch the exact piece sum.`);
+          }
         }
         if (qty === null || qty <= 0) throw new Error('Outward Quantity must be > 0.');
         if (qty > Number(lot.available_qty) + 1e-6) throw new Error(`Insufficient stock in ${lot.lot_number}. Available: ${lot.available_qty}`);
@@ -916,7 +921,11 @@
             if (p.status !== 'IN_STOCK') throw new Error(`Piece #${pno} is already dispatched/issued.`);
             selectedPieces.push(p);
           });
-          if (qty === null) qty = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+          const pieceSum = round3(selectedPieces.reduce((s, p) => s + Number(p.qty || 0), 0));
+          if (qty === null) qty = pieceSum;
+          else if (Math.abs(qty - pieceSum) > 0.05) {
+            throw new Error(`Selected pieces total ${pieceSum}, which does not match qty ${qty}. Clear piece selection for partial qty, or dispatch the exact piece sum.`);
+          }
         }
         if (qty === null || qty <= 0) throw new Error('Issue Quantity must be > 0.');
         if (qty > Number(src.available_qty) + 1e-6) throw new Error(`Insufficient balance in ${src.lot_number}. Available: ${src.available_qty}`);
@@ -1027,7 +1036,8 @@
           db.movements.push({ id: ++db.seq.movements, movement_date: d, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow, direction: 'PROCESS_OUT', stage_from: oldStage, stage_to: `FG: ${fgIt.sku}`, qty_in: 0, qty_out: totalDeduct, wastage_qty: waste, party_or_operator: op, doc_ref: docRef, vehicle_no: '', remarks: moveRem, created_at: n });
           db.movements.push({ id: ++db.seq.movements, movement_date: d, lot_id: fgLot.id, item_id: fgIt.id, workflow: lot.workflow, direction: 'PROCESS_IN', stage_from: oldStage, stage_to: 'FG', qty_in: outQ, qty_out: 0, wastage_qty: 0, party_or_operator: op || 'In-House', doc_ref: docRef || lot.lot_number, vehicle_no: '', remarks: `From ${lot.lot_number}`, created_at: n });
           db.process_logs.push({ id: ++db.seq.process_logs, log_date: d, workflow: lot.workflow, lot_id: lot.id, from_stage: oldStage, to_stage: 'FG', input_qty: totalDeduct, output_qty: outQ, wastage_qty: waste, operator_or_party: op, doc_ref: docRef, output_lot_id: fgLot.id, remarks: moveRem, created_at: n });
-          saveDb(db); return { mode: 'FG_CREATED', fg_lot: enrichLot(db, fgLot) };
+          const pcRem = (db.lot_pieces || []).filter((p) => p.lot_id === lot.id && p.status === 'IN_STOCK').length;
+          saveDb(db); return { mode: 'FG_CREATED', fg_lot: enrichLot(db, fgLot), piece_sync_warning: pcRem > 0 };
         }
 
         if (waste > Number(lot.available_qty) + 1e-6) throw new Error(`Wastage (${waste}) exceeds available qty (${lot.available_qty}).`);
@@ -1199,6 +1209,7 @@
 
         const aggQty = {};
         const seenPcs = {};
+        const simAvail = {};
         const prepared = [];
         lines.forEach((ln, idx) => {
           const lid = parseIntStrict(ln.lot_id, `Line #${idx + 1} Lot`, { min: 1 });
@@ -1225,8 +1236,12 @@
               if (pr.status !== 'IN_STOCK') throw new Error(`Line #${idx + 1}: Piece #${pno} already dispatched on ${lot.lot_number}.`);
               return pr;
             });
+            const pieceSum = round3(selPieces.reduce((s, r) => s + Number(r.qty || 0), 0));
             const reqQ = parseFiniteNum(ln.qty, `Line #${idx + 1} qty`, { min: 0.001, allowNull: true });
-            lqty = reqQ !== null ? reqQ : round3(selPieces.reduce((s, r) => s + Number(r.qty || 0), 0));
+            if (reqQ !== null && Math.abs(reqQ - pieceSum) > 0.05) {
+              throw new Error(`Line #${idx + 1}: Selected pieces total ${pieceSum}, which does not match qty ${reqQ}.`);
+            }
+            lqty = pieceSum;
           } else {
             lqty = parseFiniteNum(ln.qty, `Line #${idx + 1} qty`, { min: 0.001 });
           }
@@ -1235,15 +1250,17 @@
             throw new Error(`Line #${idx + 1}: Insufficient stock in ${lot.lot_number}. Requested: ${aggQty[lid]}, Available: ${lot.available_qty}`);
           }
           const oldest = db.lots
-            .filter((x) => x.item_id === lot.item_id && x.available_qty > 0 && !x.is_void)
+            .filter((x) => x.item_id === lot.item_id && !x.is_void && (simAvail[x.id] !== undefined ? simAvail[x.id] : Number(x.available_qty)) > 1e-6)
             .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id)[0];
           if (oldest && oldest.id !== lot.id) {
             const reasonText = ovReason || lRem || String(body.remarks || '').trim();
             if (!fifoOv || !reasonText) {
-              throw new Error(`FIFO rule on ${lot.lot_number}: older lot ${oldest.lot_number} (${oldest.received_date}, avail ${oldest.available_qty}) must be dispatched first (or tick Override FIFO with a reason).`);
+              const remOld = simAvail[oldest.id] !== undefined ? simAvail[oldest.id] : oldest.available_qty;
+              throw new Error(`FIFO rule on ${lot.lot_number}: older lot ${oldest.lot_number} (${oldest.received_date}, avail ${remOld}) must be dispatched first (or tick Override FIFO with a reason).`);
             }
             lRem = `[FIFO OVERRIDE (oldest: ${oldest.lot_number}): ${reasonText}] ${lRem}`.trim();
           }
+          simAvail[lid] = round3(Math.max(0, (simAvail[lid] !== undefined ? simAvail[lid] : Number(lot.available_qty)) - lqty));
           prepared.push({ lot, it, pnos, selPieces, lqty, gw, lRem });
         });
 
@@ -1300,6 +1317,39 @@
         });
         saveDb(db);
         return { ...ch, items: chItems };
+      }
+      if (path.startsWith('/api/challans/') && path.endsWith('/cancel')) {
+        const cid = parseIntStrict(path.split('/')[3], 'Challan ID', { min: 1 });
+        const ch = (db.challans || []).find((x) => x.id === cid);
+        if (!ch) throw new Error('Challan not found.');
+        if (ch.is_cancelled) throw new Error('Challan is already cancelled.');
+        const reason = String(body.reason || 'Cancelled by user').trim();
+        const cdate = parseIsoDate(body.date, 'Cancel Date', localToday());
+        (db.challan_items || []).filter((ci) => ci.challan_id === cid).forEach((ci) => {
+          const lot = db.lots.find((x) => x.id === ci.lot_id);
+          if (!lot) return;
+          lot.available_qty = round3(Number(lot.available_qty) + Number(ci.qty || 0));
+          lot.is_open = (lot.available_qty > 0 && lot.available_qty < Number(lot.initial_qty)) ? 1 : 0;
+          if (['Outward', 'Dispatched'].includes(lot.stage) && lot.available_qty > 0) {
+            lot.stage = WORKFLOWS[lot.workflow].stages[0];
+          }
+          db.movements.push({
+            id: ++db.seq.movements, movement_date: cdate, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow,
+            direction: 'ADJUSTMENT', stage_from: 'CANCELLED', stage_to: lot.stage,
+            qty_in: Number(ci.qty || 0), qty_out: 0, wastage_qty: 0,
+            party_or_operator: ch.party_name, doc_ref: ch.challan_no, vehicle_no: '', remarks: `CHALLAN CANCELLED: ${reason}`, created_at: n,
+          });
+          if (ci.movement_id) {
+            (db.lot_pieces || []).filter((p) => p.lot_id === lot.id && p.movement_id === ci.movement_id).forEach((p) => {
+              p.status = 'IN_STOCK'; p.movement_id = null; p.dispatched_date = ''; p.party_name = ''; p.doc_ref = '';
+            });
+          }
+          syncLotPackCountsFromPieces(db, lot);
+        });
+        ch.is_cancelled = 1;
+        ch.remarks = `${ch.remarks ? ch.remarks + ' | ' : ''}CANCELLED (${cdate}): ${reason}`;
+        saveDb(db);
+        return { ...ch, items: (db.challan_items || []).filter((ci) => ci.challan_id === cid) };
       }
       if (path === '/api/reset-all') { saveDb(freshDb(true)); return { ok: true }; }
       if (path === '/api/load-demo') {
@@ -1373,10 +1423,13 @@
         let packing_info = 'packing_info' in body ? String(body.packing_info || '').trim() : (lot.packing_info || '');
         if (!packing_info) packing_info = formatPackInfo(pack_unit, pack_qty_per, pack_count, loose_qty, it.unit);
 
+        let nextStage = lot.stage;
+        let nextIsOpen = body.is_open !== undefined ? (body.is_open ? 1 : 0) : lot.is_open;
         if ('available_qty' in body && body.available_qty !== null && String(body.available_qty).trim() !== '') {
           const reqAvail = parseFiniteNum(body.available_qty, 'Available Qty', { min: 0 });
           const diff = round3(reqAvail - Number(lot.available_qty));
           if (Math.abs(diff) > 1e-6) {
+            if (lot.is_void) throw new Error('Cannot adjust quantity of a voided lot. Create a new inward lot instead.');
             const adjDate = parseIsoDate(body.adjust_date, 'Adjustment Date', localToday());
             db.movements.push({
               id: ++db.seq.movements, movement_date: adjDate, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow,
@@ -1386,16 +1439,22 @@
               remarks: String(body.adjust_reason || 'Physical stock edit').trim(), created_at: n,
             });
             lot.available_qty = reqAvail;
+            if (reqAvail === 0) {
+              nextIsOpen = 0;
+              nextStage = lot.workflow === 'TD' ? 'Outward' : 'Dispatched';
+            } else if (reqAvail > 0 && ['Outward', 'Dispatched'].includes(nextStage)) {
+              nextStage = WORKFLOWS[lot.workflow].stages[0];
+            }
           }
         }
         Object.assign(lot, {
-          received_date: recv, color_hex: mc.hex, color_name: mc.name,
+          received_date: recv, color_hex: mc.hex, color_name: mc.name, stage: nextStage,
           pack_unit, pack_qty_per, pack_count, loose_qty, packing_info,
           party_name: String(body.party_name ?? lot.party_name ?? '').trim(),
           bill_ref: String(body.bill_ref ?? lot.bill_ref ?? '').trim(),
           rack_location: String(body.rack_location ?? lot.rack_location ?? '').trim(),
           specs: String(body.specs ?? lot.specs ?? '').trim(),
-          is_open: body.is_open !== undefined ? (body.is_open ? 1 : 0) : lot.is_open,
+          is_open: nextIsOpen,
           qc_status: VALID_QC.includes(String(body.qc_status || '').toUpperCase()) ? String(body.qc_status).toUpperCase() : lot.qc_status,
           notes: String(body.notes ?? lot.notes ?? '').trim(),
         });

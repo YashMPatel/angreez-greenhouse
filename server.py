@@ -430,6 +430,7 @@ def init_db():
                 total_items INTEGER NOT NULL DEFAULT 0,
                 total_packs INTEGER NOT NULL DEFAULT 0,
                 total_gross_wt REAL NOT NULL DEFAULT 0,
+                is_cancelled INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -460,6 +461,7 @@ def init_db():
         _ensure_column(conn, "lots", "pack_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "lots", "loose_qty", "REAL NOT NULL DEFAULT 0")
         _ensure_column(conn, "lots", "is_void", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "challans", "is_cancelled", "INTEGER NOT NULL DEFAULT 0")
 
         defaults = {
             "company_name": DEFAULT_COMPANY_NAME,
@@ -935,6 +937,7 @@ def _validate_challans(raw_challans, raw_items, lot_ids, item_ids):
             "total_items": parse_int(c.get("total_items", 0), "challan.total_items", min_val=0, default=0),
             "total_packs": parse_int(c.get("total_packs", 0), "challan.total_packs", min_val=0, default=0),
             "total_gross_wt": parse_finite_float(c.get("total_gross_wt", 0), "challan.total_gross_wt", min_val=0, default=0),
+            "is_cancelled": 1 if c.get("is_cancelled") else 0,
             "created_at": str(c.get("created_at") or datetime.now().isoformat(timespec="seconds")),
         })
     ci_ids = set()
@@ -1091,6 +1094,8 @@ class AppHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/"):
             try:
                 return self.handle_api_get(path, qs)
+            except PermissionError as exc:
+                return self._send_error(str(exc), 401)
             except ValueError as exc:
                 return self._send_error(str(exc), 400)
             except Exception as exc:
@@ -1099,7 +1104,11 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         rel = path.lstrip("/") or "index.html"
         full = os.path.normpath(os.path.join(PUBLIC_DIR, rel))
-        if not full.startswith(PUBLIC_DIR) or not os.path.isfile(full):
+        try:
+            in_pub = os.path.commonpath([PUBLIC_DIR, full]) == PUBLIC_DIR
+        except ValueError:
+            in_pub = False
+        if not in_pub or not os.path.isfile(full):
             self.path = "/index.html"
         return super().do_GET()
 
@@ -1179,6 +1188,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                     "is_local": self._is_localhost(),
                     "schema_version": SCHEMA_VERSION,
                 })
+
+            # Protect all sensitive data GET endpoints when LAN PIN is enabled
+            if is_pin_enabled(conn) and not self._is_authenticated(conn):
+                raise PermissionError("LAN PIN login required. Open Settings → Unlock.")
 
             if path == "/api/dashboard":
                 items_count = conn.execute("SELECT COUNT(*) as c FROM items").fetchone()["c"]
@@ -1664,6 +1677,12 @@ class AppHandler(SimpleHTTPRequestHandler):
                     piece_sum = safe_round(sum(float(r["qty"] or 0) for r in found))
                     if qty is None:
                         qty = piece_sum
+                    elif abs(float(qty) - piece_sum) > 0.05:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(
+                            f"Selected pieces total {piece_sum}, which does not match qty {qty}. "
+                            f"Clear piece selection for partial qty dispatch, or dispatch the exact piece sum."
+                        )
                 if qty is None or qty <= 0:
                     conn.execute("ROLLBACK")
                     raise ValueError("Outward Quantity must be > 0.")
@@ -1771,8 +1790,12 @@ class AppHandler(SimpleHTTPRequestHandler):
                         conn.execute("ROLLBACK")
                         raise ValueError(f"Piece(s) already dispatched/issued: {_format_piece_ranges(already_out)}")
                     selected_pieces = found
+                    piece_sum_ip = safe_round(sum(float(r["qty"] or 0) for r in found))
                     if qty is None:
-                        qty = safe_round(sum(float(r["qty"] or 0) for r in found))
+                        qty = piece_sum_ip
+                    elif abs(float(qty) - piece_sum_ip) > 0.05:
+                        conn.execute("ROLLBACK")
+                        raise ValueError(f"Selected pieces total {piece_sum_ip}, which does not match qty {qty}.")
                 if qty is None or qty <= 0:
                     conn.execute("ROLLBACK")
                     raise ValueError("Issue Quantity must be > 0.")
@@ -1959,7 +1982,11 @@ class AppHandler(SimpleHTTPRequestHandler):
                         "SELECT l.*, i.sku, i.name as item_name, i.unit FROM lots l JOIN items i ON i.id=l.item_id WHERE l.id=?",
                         (fg_lot_id,),
                     ).fetchone()
-                    return self._send_json({"mode": "FG_CREATED", "fg_lot": dict(fg_lot)}, 201)
+                    pc_rem = conn.execute(
+                        "SELECT COUNT(*) as c FROM lot_pieces WHERE lot_id=? AND status='IN_STOCK'",
+                        (lot_id,),
+                    ).fetchone()["c"]
+                    return self._send_json({"mode": "FG_CREATED", "fg_lot": dict(fg_lot), "piece_sync_warning": pc_rem > 0}, 201)
 
                 # Mode B: Advance lot stage (in-place WIP tracking with optional wastage reduction)
                 if wastage > float(lot["available_qty"]) + 1e-6:
@@ -2270,6 +2297,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     # Aggregate validations per lot (prevents duplicate lot/piece double-spend!)
                     agg_qty = {}
                     seen_pcs = {}
+                    sim_avail = {}
                     prepared = []
                     for idx, ln in enumerate(lines, start=1):
                         if not isinstance(ln, dict):
@@ -2304,9 +2332,12 @@ class AppHandler(SimpleHTTPRequestHandler):
                             already = [r["piece_no"] for r in prows if r["status"] != "IN_STOCK"]
                             if already:
                                 raise ValueError(f"Line #{idx}: Piece(s) already dispatched on {lot['lot_number']}: {_format_piece_ranges(already)}")
+                            piece_sum = safe_round(sum(float(r["qty"] or 0) for r in prows))
                             lqty = parse_finite_float(ln.get("qty"), f"Line #{idx} qty", min_val=0.001, allow_none=True)
                             if lqty is None:
-                                lqty = safe_round(sum(float(r["qty"] or 0) for r in prows))
+                                lqty = piece_sum
+                            elif abs(float(lqty) - piece_sum) > 0.05:
+                                raise ValueError(f"Line #{idx}: Selected pieces total {piece_sum}, which does not match qty {lqty}.")
                         else:
                             lqty = parse_finite_float(ln.get("qty"), f"Line #{idx} qty", min_val=0.001)
 
@@ -2314,23 +2345,25 @@ class AppHandler(SimpleHTTPRequestHandler):
                         if agg_qty[lid] > float(lot["available_qty"]) + 1e-6:
                             raise ValueError(f"Line #{idx}: Insufficient stock in {lot['lot_number']}. Requested total: {agg_qty[lid]}, Available: {lot['available_qty']}")
 
-                        # FIFO check against oldest lot of same item
-                        oldest = conn.execute(
+                        # FIFO check accounting for earlier lines in this SAME challan
+                        item_lots = conn.execute(
                             """SELECT id, lot_number, received_date, available_qty FROM lots
                                WHERE item_id=? AND available_qty > 0 AND is_void = 0
-                               ORDER BY received_date ASC, id ASC LIMIT 1""",
+                               ORDER BY received_date ASC, id ASC""",
                             (lot["item_id"],),
-                        ).fetchone()
+                        ).fetchall()
+                        oldest = next((il for il in item_lots if sim_avail.get(il["id"], float(il["available_qty"])) > 1e-6), None)
                         if oldest and oldest["id"] != lot["id"]:
-                            # Allow if oldest lot is already being fully cleared in earlier lines of this same challan
                             if not (fifo_ov and (ov_reason or l_rem or ch_rem)):
+                                rem_old = safe_round(sim_avail.get(oldest["id"], float(oldest["available_qty"])))
                                 raise ValueError(
                                     f"FIFO rule on {lot['lot_number']}: older lot {oldest['lot_number']} "
-                                    f"({oldest['received_date']}, avail {oldest['available_qty']}) must be dispatched first "
+                                    f"({oldest['received_date']}, avail {rem_old}) must be dispatched first "
                                     f"(or tick Override FIFO with a reason)."
                                 )
                             l_rem = f"[FIFO OVERRIDE (oldest: {oldest['lot_number']}): {ov_reason or l_rem or ch_rem}] {l_rem}".strip()
 
+                        sim_avail[lid] = safe_round(max(0.0, sim_avail.get(lid, float(lot["available_qty"])) - lqty))
                         prepared.append((lot, pnos, lqty, gw, l_rem))
 
                     ch_no = custom_no or _next_challan_no(conn, ch_date)
@@ -2467,6 +2500,55 @@ class AppHandler(SimpleHTTPRequestHandler):
                 conn.execute("COMMIT")
                 return self._send_json({"ok": True, "loaded": True})
 
+            if path.startswith("/api/challans/") and path.endswith("/cancel"):
+                cid = parse_int(path.strip("/").split("/")[2], "Challan ID", min_val=1)
+                reason = str(body.get("reason") or "Cancelled by user").strip()
+                cdate = parse_iso_date(body.get("date"), "Cancel Date", default=date.today().isoformat())
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    ch = conn.execute("SELECT * FROM challans WHERE id=?", (cid,)).fetchone()
+                    if not ch:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Challan not found.")
+                    if ch["is_cancelled"]:
+                        conn.execute("ROLLBACK")
+                        raise ValueError("Challan is already cancelled.")
+                    items = conn.execute("SELECT * FROM challan_items WHERE challan_id=?", (cid,)).fetchall()
+                    for ci in items:
+                        lot = conn.execute("SELECT * FROM lots WHERE id=?", (ci["lot_id"],)).fetchone()
+                        if lot:
+                            new_avail = safe_round(float(lot["available_qty"]) + float(ci["qty"] or 0))
+                            is_open = 1 if (0 < new_avail < float(lot["initial_qty"])) else 0
+                            new_stage = lot["stage"]
+                            if new_stage in ("Outward", "Dispatched") and new_avail > 0:
+                                new_stage = WORKFLOWS[lot["workflow"]]["stages"][0]
+                            conn.execute(
+                                "UPDATE lots SET available_qty=?, is_open=?, stage=? WHERE id=?",
+                                (new_avail, is_open, new_stage, lot["id"]),
+                            )
+                            conn.execute(
+                                """INSERT INTO movements (movement_date, lot_id, item_id, workflow, direction, stage_from, stage_to,
+                                   qty_in, qty_out, wastage_qty, party_or_operator, doc_ref, remarks, created_at)
+                                   VALUES (?, ?, ?, ?, 'ADJUSTMENT', 'CANCELLED', ?, ?, 0, 0, ?, ?, ?, ?)""",
+                                (cdate, lot["id"], lot["item_id"], lot["workflow"], new_stage, float(ci["qty"] or 0),
+                                 ch["party_name"], ch["challan_no"], f"CHALLAN CANCELLED: {reason}", now),
+                            )
+                            if ci["movement_id"]:
+                                conn.execute(
+                                    "UPDATE lot_pieces SET status='IN_STOCK', movement_id=NULL, dispatched_date='', party_name='', doc_ref='' WHERE lot_id=? AND movement_id=?",
+                                    (lot["id"], ci["movement_id"]),
+                                )
+                            _sync_lot_pack_counts_from_pieces(conn, lot["id"])
+                    new_rem = f"{ch['remarks']} | CANCELLED ({cdate}): {reason}".strip(" |")
+                    conn.execute("UPDATE challans SET is_cancelled=1, remarks=? WHERE id=?", (new_rem, cid))
+                    conn.execute("COMMIT")
+                    res = dict(conn.execute("SELECT * FROM challans WHERE id=?", (cid,)).fetchone())
+                    res["items"] = rows_to_dicts(conn.execute("SELECT * FROM challan_items WHERE challan_id=? ORDER BY id ASC", (cid,)).fetchall())
+                    return self._send_json(res)
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+
             if path == "/api/restore":
                 # Validate EVERYTHING before touching DB, then restore atomically!
                 settings, items, lots, movements, process_logs, counters, pcounts, lpieces = _validate_backup_payload(body)
@@ -2547,11 +2629,11 @@ class AppHandler(SimpleHTTPRequestHandler):
                     for ch in challans_bk:
                         conn.execute(
                             """INSERT INTO challans (id, challan_no, challan_date, party_name, site_or_address, vehicle_no,
-                               driver_name, lr_no, invoice_ref, remarks, total_items, total_packs, total_gross_wt, created_at)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                               driver_name, lr_no, invoice_ref, remarks, total_items, total_packs, total_gross_wt, is_cancelled, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (ch["id"], ch["challan_no"], ch["challan_date"], ch["party_name"], ch["site_or_address"],
                              ch["vehicle_no"], ch["driver_name"], ch["lr_no"], ch["invoice_ref"], ch["remarks"],
-                             ch["total_items"], ch["total_packs"], ch["total_gross_wt"], ch["created_at"]),
+                             ch["total_items"], ch["total_packs"], ch["total_gross_wt"], ch["is_cancelled"], ch["created_at"]),
                         )
                     for ci in challan_items_bk:
                         conn.execute(
@@ -2567,7 +2649,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     conn.execute("ROLLBACK")
                     raise
                 return self._send_json({"ok": True, "counts": {
-                    "items": len(items), "lots": len(lots), "movements": len(movements), "physical_counts": len(pcounts),
+                    "items": len(items), "lots": len(lots), "movements": len(movements), "physical_counts": len(pcounts), "challans": len(challans_bk),
                 }})
 
             return self._send_error("Endpoint not found", 404)
@@ -2665,10 +2747,15 @@ class AppHandler(SimpleHTTPRequestHandler):
                     pack_info_in = format_pack_info(pack_unit, pack_qty_per, pack_count, loose_qty, unit)
 
                 new_avail = float(lot["available_qty"])
+                new_stage = lot["stage"]
+                is_open = 1 if body.get("is_open", lot["is_open"]) else 0
                 if "available_qty" in body and body.get("available_qty") is not None and str(body.get("available_qty")).strip() != "":
                     req_avail = parse_finite_float(body.get("available_qty"), "Available Qty", min_val=0)
                     diff = safe_round(req_avail - new_avail)
                     if abs(diff) > 1e-6:
+                        if lot["is_void"]:
+                            conn.execute("ROLLBACK")
+                            raise ValueError("Cannot adjust quantity of a voided lot. Create a new inward lot instead.")
                         adj_date = parse_iso_date(body.get("adjust_date"), "Adjustment Date", default=date.today().isoformat())
                         adj_reason = str(body.get("adjust_reason") or "Physical stock edit").strip()
                         qty_in = diff if diff > 0 else 0.0
@@ -2680,15 +2767,19 @@ class AppHandler(SimpleHTTPRequestHandler):
                             (adj_date, lot_id, lot["item_id"], lot["workflow"], lot["stage"], qty_in, qty_out, lot["lot_number"], adj_reason, now),
                         )
                         new_avail = req_avail
+                        if new_avail == 0:
+                            is_open = 0
+                            new_stage = "Outward" if lot["workflow"] == "TD" else "Dispatched"
+                        elif new_avail > 0 and new_stage in ("Outward", "Dispatched"):
+                            new_stage = WORKFLOWS[lot["workflow"]]["stages"][0]
 
-                is_open = 1 if body.get("is_open", lot["is_open"]) else 0
                 conn.execute(
-                    """UPDATE lots SET received_date=?, color_hex=?, color_name=?, available_qty=?,
+                    """UPDATE lots SET received_date=?, color_hex=?, color_name=?, available_qty=?, stage=?,
                        pack_unit=?, pack_qty_per=?, pack_count=?, loose_qty=?, packing_info=?,
                        party_name=?, bill_ref=?, rack_location=?, specs=?, is_open=?, qc_status=?, notes=?
                        WHERE id=?""",
                     (
-                        recv_date, mc_hex, mc_name, new_avail,
+                        recv_date, mc_hex, mc_name, new_avail, new_stage,
                         pack_unit, pack_qty_per, pack_count, loose_qty, pack_info_in,
                         str(body.get("party_name", lot["party_name"])).strip(),
                         str(body.get("bill_ref", lot["bill_ref"])).strip(),
