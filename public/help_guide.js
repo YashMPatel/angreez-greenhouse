@@ -119,6 +119,15 @@
           </ol>
           <p class="ug-note">🔒 <strong>FIFO Protection:</strong> જો કોઈ ભૂલથી જૂનો lot પડ્યો હોવા છતાં નવો lot dispatch કરવા જાય, તો એપ તેને <strong>block</strong> કરશે! ખાસ કારણ હોય (જેમ કે customer ને ચોક્કસ cut/width જોઈએ) તો જ <strong><code>Override FIFO</code></strong> tick કરી કારણ લખીને આગળ વધવું. Double-dispatch (એક જ <code>#7</code> બે વાર) પણ block થાય છે.</p>
           <p><strong>4 Outward Types:</strong> <code>OUTWARD</code> (Customer dispatch) • <code>ISSUE</code> (Site/Factory વપરાશ) • <code>SCRAP</code> (ખરાબ/નુકસાન) • <code>ADJUSTMENT</code> (Physical minus).</p>
+          <div class="ug-demo">
+            <strong>📋 Multi-Item Dispatch Challan (એકસાથે ઘણી Items / Truck Dispatch):</strong>
+            <ul>
+              <li><code>- Outward</code> પેજ પર <strong><code>📋 + Create Dispatch Challan (Multi-Item)</code></strong> દબાવો.</li>
+              <li>Customer, Site, Vehicle #, Driver, LR #, અને <strong><code>+ Add Item / Lot</code></strong> થી જેટલી item જોઈએ તે ઉમેરી, દરેકના exact <code>/1, /2, /3…</code> Boxes/Pieces અને optional <strong>Gross Weight (Kg)</strong> નાખો.</li>
+              <li>Confirm કરતાં જ <strong>એકસાથે બધા stock બાદ</strong> થાય અને Auto Challan # (<strong><code>DC-2612-001</code></strong>) સાથે <strong>Dispatch Challans</strong> register માં Date-wise સેવ થાય!</li>
+              <li>Sales Invoice બને પછી <strong><code>+ Inv #</code></strong> બટનથી Invoice નંબર લિંક કરી રાખો અને ગમે ત્યારે <strong><code>🖨️ PDF</code></strong> અથવા <strong><code>CSV</code></strong> download કરો.</li>
+            </ul>
+          </div>
         </section>
 
         <section id="ug-s5" class="ug-sec">

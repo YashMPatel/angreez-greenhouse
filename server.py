@@ -415,6 +415,42 @@ def init_db():
                 notes TEXT DEFAULT '',
                 UNIQUE(lot_id, piece_no)
             );
+
+            CREATE TABLE IF NOT EXISTS challans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                challan_no TEXT UNIQUE NOT NULL,
+                challan_date TEXT NOT NULL,
+                party_name TEXT NOT NULL,
+                site_or_address TEXT DEFAULT '',
+                vehicle_no TEXT DEFAULT '',
+                driver_name TEXT DEFAULT '',
+                lr_no TEXT DEFAULT '',
+                invoice_ref TEXT DEFAULT '',
+                remarks TEXT DEFAULT '',
+                total_items INTEGER NOT NULL DEFAULT 0,
+                total_packs INTEGER NOT NULL DEFAULT 0,
+                total_gross_wt REAL NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS challan_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                challan_id INTEGER NOT NULL REFERENCES challans(id) ON DELETE CASCADE,
+                lot_id INTEGER NOT NULL REFERENCES lots(id) ON DELETE RESTRICT,
+                item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE RESTRICT,
+                movement_id INTEGER,
+                lot_number TEXT NOT NULL,
+                sku TEXT NOT NULL,
+                item_name TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                pack_unit TEXT DEFAULT '',
+                pack_qty_per REAL NOT NULL DEFAULT 0,
+                piece_nos TEXT DEFAULT '',
+                piece_count INTEGER NOT NULL DEFAULT 0,
+                qty REAL NOT NULL DEFAULT 0,
+                gross_weight REAL NOT NULL DEFAULT 0,
+                remarks TEXT DEFAULT ''
+            );
             """
         )
 
@@ -852,6 +888,84 @@ def _validate_backup_payload(body):
     return settings, items, lots, movements, process_logs, counters, pcounts, _validate_lot_pieces(body.get("lot_pieces", []), lot_ids)
 
 
+def _next_challan_no(conn, dt_str=None):
+    try:
+        ym = str(dt_str)[:7].replace("-", "")[2:] if dt_str else datetime.now().strftime("%y%m")
+    except Exception:
+        ym = datetime.now().strftime("%y%m")
+    prefix = f"DC-{ym}"
+    row = conn.execute("SELECT last_num FROM counters WHERE prefix=?", (prefix,)).fetchone()
+    num = (row["last_num"] + 1) if row else 1
+    conn.execute(
+        "INSERT INTO counters (prefix, last_num) VALUES (?, ?) ON CONFLICT(prefix) DO UPDATE SET last_num=excluded.last_num",
+        (prefix, num),
+    )
+    return f"{prefix}-{num:03d}"
+
+
+def _validate_challans(raw_challans, raw_items, lot_ids, item_ids):
+    if raw_challans is None:
+        raw_challans = []
+    if raw_items is None:
+        raw_items = []
+    if not isinstance(raw_challans, list) or not isinstance(raw_items, list):
+        raise ValueError("Backup 'challans'/'challan_items' must be arrays.")
+    ch_out, ci_out = [], []
+    ch_ids, ch_nos = set(), set()
+    for c in raw_challans:
+        if not isinstance(c, dict):
+            raise ValueError("Invalid challan record in backup.")
+        cid = parse_int(c.get("id"), "challan.id", min_val=1)
+        cno = str(c.get("challan_no", "")).strip().upper()
+        if not cno:
+            raise ValueError(f"Challan #{cid} missing challan_no.")
+        if cid in ch_ids or cno in ch_nos:
+            raise ValueError(f"Duplicate challan in backup: {cno}")
+        ch_ids.add(cid); ch_nos.add(cno)
+        ch_out.append({
+            "id": cid, "challan_no": cno,
+            "challan_date": parse_iso_date(c.get("challan_date"), f"challan {cno} date"),
+            "party_name": str(c.get("party_name", "")).strip(),
+            "site_or_address": str(c.get("site_or_address", "")).strip(),
+            "vehicle_no": str(c.get("vehicle_no", "")).strip(),
+            "driver_name": str(c.get("driver_name", "")).strip(),
+            "lr_no": str(c.get("lr_no", "")).strip(),
+            "invoice_ref": str(c.get("invoice_ref", "")).strip(),
+            "remarks": str(c.get("remarks", "")).strip(),
+            "total_items": parse_int(c.get("total_items", 0), "challan.total_items", min_val=0, default=0),
+            "total_packs": parse_int(c.get("total_packs", 0), "challan.total_packs", min_val=0, default=0),
+            "total_gross_wt": parse_finite_float(c.get("total_gross_wt", 0), "challan.total_gross_wt", min_val=0, default=0),
+            "created_at": str(c.get("created_at") or datetime.now().isoformat(timespec="seconds")),
+        })
+    ci_ids = set()
+    for ci in raw_items:
+        if not isinstance(ci, dict):
+            raise ValueError("Invalid challan_item record in backup.")
+        ciid = parse_int(ci.get("id"), "challan_item.id", min_val=1)
+        cid = parse_int(ci.get("challan_id"), "challan_item.challan_id", min_val=1)
+        lid = parse_int(ci.get("lot_id"), "challan_item.lot_id", min_val=1)
+        iid = parse_int(ci.get("item_id"), "challan_item.item_id", min_val=1)
+        if ciid in ci_ids or cid not in ch_ids or lid not in lot_ids or iid not in item_ids:
+            raise ValueError(f"Invalid challan_item #{ciid} reference in backup.")
+        ci_ids.add(ciid)
+        ci_out.append({
+            "id": ciid, "challan_id": cid, "lot_id": lid, "item_id": iid,
+            "movement_id": parse_int(ci.get("movement_id"), "challan_item.movement_id", min_val=1, allow_none=True),
+            "lot_number": str(ci.get("lot_number", "")).strip(),
+            "sku": str(ci.get("sku", "")).strip(),
+            "item_name": str(ci.get("item_name", "")).strip(),
+            "unit": str(ci.get("unit", "")).strip(),
+            "pack_unit": str(ci.get("pack_unit", "")).strip(),
+            "pack_qty_per": parse_finite_float(ci.get("pack_qty_per", 0), "challan_item.pack_qty_per", min_val=0, default=0),
+            "piece_nos": str(ci.get("piece_nos", "")).strip(),
+            "piece_count": parse_int(ci.get("piece_count", 0), "challan_item.piece_count", min_val=0, default=0),
+            "qty": parse_finite_float(ci.get("qty", 0), "challan_item.qty", min_val=0, default=0),
+            "gross_weight": parse_finite_float(ci.get("gross_weight", 0), "challan_item.gross_weight", min_val=0, default=0),
+            "remarks": str(ci.get("remarks", "")).strip(),
+        })
+    return ch_out, ci_out
+
+
 def _validate_lot_pieces(raw_pieces, lot_ids):
     if raw_pieces is None:
         return []
@@ -1271,6 +1385,47 @@ class AppHandler(SimpleHTTPRequestHandler):
                     })
                 return self._send_json({"month": month, "rows": result})
 
+            if path == "/api/challans":
+                dt_from = (qs.get("from") or [""])[0].strip()
+                dt_to = (qs.get("to") or [""])[0].strip()
+                q = (qs.get("q") or [""])[0].strip().lower()
+                sql = "SELECT * FROM challans WHERE 1=1"
+                params = []
+                if dt_from:
+                    sql += " AND challan_date >= ?"
+                    params.append(parse_iso_date(dt_from, "from date"))
+                if dt_to:
+                    sql += " AND challan_date <= ?"
+                    params.append(parse_iso_date(dt_to, "to date"))
+                sql += " ORDER BY challan_date DESC, id DESC"
+                ch_rows = rows_to_dicts(conn.execute(sql, params).fetchall())
+                if ch_rows:
+                    ids = [c["id"] for c in ch_rows]
+                    ph = ",".join("?" for _ in ids)
+                    it_rows = rows_to_dicts(conn.execute(
+                        f"SELECT * FROM challan_items WHERE challan_id IN ({ph}) ORDER BY id ASC", ids
+                    ).fetchall())
+                    by_ch = {}
+                    for ir in it_rows:
+                        by_ch.setdefault(ir["challan_id"], []).append(ir)
+                    for c in ch_rows:
+                        c["items"] = by_ch.get(c["id"], [])
+                if q:
+                    ch_rows = [
+                        c for c in ch_rows
+                        if q in (c["challan_no"] + " " + c["party_name"] + " " + c["vehicle_no"] + " " + c["lr_no"] + " " + c["invoice_ref"] + " " + " ".join(i["item_name"] + " " + i["lot_number"] + " " + i["sku"] for i in c.get("items", []))).lower()
+                    ]
+                return self._send_json(ch_rows)
+
+            if path.startswith("/api/challans/"):
+                cid = parse_int(path.strip("/").split("/")[2], "Challan ID", min_val=1)
+                ch = conn.execute("SELECT * FROM challans WHERE id=?", (cid,)).fetchone()
+                if not ch:
+                    return self._send_error("Challan not found", 404)
+                res = dict(ch)
+                res["items"] = rows_to_dicts(conn.execute("SELECT * FROM challan_items WHERE challan_id=? ORDER BY id ASC", (cid,)).fetchall())
+                return self._send_json(res)
+
             if path == "/api/backup":
                 if is_pin_enabled(conn) and not self._is_authenticated(conn):
                     return self._send_error("LAN PIN login required to download backup.", 401)
@@ -1285,6 +1440,8 @@ class AppHandler(SimpleHTTPRequestHandler):
                     "process_logs": rows_to_dicts(conn.execute("SELECT * FROM process_logs ORDER BY id ASC").fetchall()),
                     "physical_counts": rows_to_dicts(conn.execute("SELECT * FROM physical_counts ORDER BY month ASC, item_id ASC").fetchall()),
                     "lot_pieces": rows_to_dicts(conn.execute("SELECT * FROM lot_pieces ORDER BY lot_id ASC, piece_no ASC").fetchall()),
+                    "challans": rows_to_dicts(conn.execute("SELECT * FROM challans ORDER BY id ASC").fetchall()),
+                    "challan_items": rows_to_dicts(conn.execute("SELECT * FROM challan_items ORDER BY id ASC").fetchall()),
                     "counters": counters,
                 }
                 return self._send_json(data)
@@ -2092,8 +2249,150 @@ class AppHandler(SimpleHTTPRequestHandler):
                 conn.execute("COMMIT")
                 return self._send_json({"ok": True})
 
+            if path == "/api/challans":
+                ch_date = parse_iso_date(body.get("challan_date"), "Challan Date", default=date.today().isoformat())
+                party = str(body.get("party_name") or "").strip()
+                if not party:
+                    raise ValueError("Customer / Party Name is required.")
+                site = str(body.get("site_or_address") or "").strip()
+                vehicle = str(body.get("vehicle_no") or "").strip()
+                driver = str(body.get("driver_name") or "").strip()
+                lr_no = str(body.get("lr_no") or "").strip()
+                inv_ref = str(body.get("invoice_ref") or "").strip()
+                ch_rem = str(body.get("remarks") or "").strip()
+                custom_no = str(body.get("challan_no") or "").strip().upper()
+                lines = body.get("lines") or []
+                if not isinstance(lines, list) or not lines:
+                    raise ValueError("Add at least one item / lot line to the challan.")
+
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    # Aggregate validations per lot (prevents duplicate lot/piece double-spend!)
+                    agg_qty = {}
+                    seen_pcs = {}
+                    prepared = []
+                    for idx, ln in enumerate(lines, start=1):
+                        if not isinstance(ln, dict):
+                            raise ValueError(f"Line #{idx} is invalid.")
+                        lid = parse_int(ln.get("lot_id"), f"Line #{idx} Lot", min_val=1)
+                        lot = conn.execute(
+                            "SELECT l.*, i.sku, i.name as item_name, i.unit FROM lots l JOIN items i ON i.id=l.item_id WHERE l.id=?",
+                            (lid,),
+                        ).fetchone()
+                        if not lot or lot["is_void"]:
+                            raise ValueError(f"Line #{idx}: Lot not found or voided.")
+                        raw_pnos = ln.get("piece_nos")
+                        pnos = sorted({parse_int(p, f"Line #{idx} piece_no", min_val=1) for p in raw_pnos}) if isinstance(raw_pnos, list) and raw_pnos else []
+                        l_rem = str(ln.get("remarks") or "").strip()
+                        gw = parse_finite_float(ln.get("gross_weight"), f"Line #{idx} gross_weight", min_val=0, default=0)
+                        fifo_ov = bool(ln.get("fifo_override") or body.get("fifo_override"))
+                        ov_reason = str(ln.get("override_reason") or body.get("override_reason") or "").strip()
+
+                        if pnos:
+                            used_set = seen_pcs.setdefault(lid, set())
+                            dup = [p for p in pnos if p in used_set]
+                            if dup:
+                                raise ValueError(f"Line #{idx}: Duplicate piece(s) selected on {lot['lot_number']}: {_format_piece_ranges(dup)}")
+                            used_set.update(pnos)
+                            ph = ",".join("?" for _ in pnos)
+                            prows = conn.execute(
+                                f"SELECT * FROM lot_pieces WHERE lot_id=? AND piece_no IN ({ph}) ORDER BY piece_no ASC",
+                                [lid, *pnos],
+                            ).fetchall()
+                            if len(prows) != len(pnos):
+                                raise ValueError(f"Line #{idx}: Piece number not found on {lot['lot_number']}.")
+                            already = [r["piece_no"] for r in prows if r["status"] != "IN_STOCK"]
+                            if already:
+                                raise ValueError(f"Line #{idx}: Piece(s) already dispatched on {lot['lot_number']}: {_format_piece_ranges(already)}")
+                            lqty = parse_finite_float(ln.get("qty"), f"Line #{idx} qty", min_val=0.001, allow_none=True)
+                            if lqty is None:
+                                lqty = safe_round(sum(float(r["qty"] or 0) for r in prows))
+                        else:
+                            lqty = parse_finite_float(ln.get("qty"), f"Line #{idx} qty", min_val=0.001)
+
+                        agg_qty[lid] = safe_round(agg_qty.get(lid, 0.0) + lqty)
+                        if agg_qty[lid] > float(lot["available_qty"]) + 1e-6:
+                            raise ValueError(f"Line #{idx}: Insufficient stock in {lot['lot_number']}. Requested total: {agg_qty[lid]}, Available: {lot['available_qty']}")
+
+                        # FIFO check against oldest lot of same item
+                        oldest = conn.execute(
+                            """SELECT id, lot_number, received_date, available_qty FROM lots
+                               WHERE item_id=? AND available_qty > 0 AND is_void = 0
+                               ORDER BY received_date ASC, id ASC LIMIT 1""",
+                            (lot["item_id"],),
+                        ).fetchone()
+                        if oldest and oldest["id"] != lot["id"]:
+                            # Allow if oldest lot is already being fully cleared in earlier lines of this same challan
+                            if not (fifo_ov and (ov_reason or l_rem or ch_rem)):
+                                raise ValueError(
+                                    f"FIFO rule on {lot['lot_number']}: older lot {oldest['lot_number']} "
+                                    f"({oldest['received_date']}, avail {oldest['available_qty']}) must be dispatched first "
+                                    f"(or tick Override FIFO with a reason)."
+                                )
+                            l_rem = f"[FIFO OVERRIDE (oldest: {oldest['lot_number']}): {ov_reason or l_rem or ch_rem}] {l_rem}".strip()
+
+                        prepared.append((lot, pnos, lqty, gw, l_rem))
+
+                    ch_no = custom_no or _next_challan_no(conn, ch_date)
+                    total_packs = sum(len(pnos) for _, pnos, _, _, _ in prepared)
+                    total_gw = safe_round(sum(gw for _, _, _, gw, _ in prepared))
+                    cur = conn.execute(
+                        """INSERT INTO challans (challan_no, challan_date, party_name, site_or_address, vehicle_no,
+                           driver_name, lr_no, invoice_ref, remarks, total_items, total_packs, total_gross_wt, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (ch_no, ch_date, party, site, vehicle, driver, lr_no, inv_ref, ch_rem, len(prepared), total_packs, total_gw, now),
+                    )
+                    ch_id = cur.lastrowid
+
+                    for lot, pnos, lqty, gw, l_rem in prepared:
+                        cur_lot = conn.execute("SELECT * FROM lots WHERE id=?", (lot["id"],)).fetchone()
+                        old_stage = cur_lot["stage"]
+                        new_avail = safe_round(max(0.0, float(cur_lot["available_qty"]) - lqty))
+                        is_open = 1 if (0 < new_avail < float(cur_lot["initial_qty"])) else 0
+                        new_stage = ("Outward" if cur_lot["workflow"] == "TD" else "Dispatched") if new_avail == 0 else old_stage
+                        conn.execute("UPDATE lots SET available_qty=?, is_open=?, stage=? WHERE id=?", (new_avail, is_open, new_stage, lot["id"]))
+
+                        p_range = _format_piece_ranges(pnos) if pnos else ""
+                        m_rem = f"Challan {ch_no}"
+                        if p_range:
+                            m_rem += f" [Pieces: {p_range}]"
+                        if l_rem:
+                            m_rem += f" | {l_rem}"
+                        mcur = conn.execute(
+                            """INSERT INTO movements (movement_date, lot_id, item_id, workflow, direction, stage_from, stage_to,
+                               qty_in, qty_out, wastage_qty, party_or_operator, doc_ref, vehicle_no, remarks, created_at)
+                               VALUES (?, ?, ?, ?, 'OUTWARD', ?, 'Outward / Dispatch', 0, ?, 0, ?, ?, ?, ?, ?)""",
+                            (ch_date, lot["id"], lot["item_id"], cur_lot["workflow"], old_stage, lqty, party, ch_no, vehicle, m_rem, now),
+                        )
+                        mid = mcur.lastrowid
+                        if pnos:
+                            ph = ",".join("?" for _ in pnos)
+                            conn.execute(
+                                f"""UPDATE lot_pieces SET status='DISPATCHED', movement_id=?, dispatched_date=?, party_name=?, doc_ref=?
+                                    WHERE lot_id=? AND piece_no IN ({ph})""",
+                                [mid, ch_date, party, ch_no, lot["id"], *pnos],
+                            )
+                            _sync_lot_pack_counts_from_pieces(conn, lot["id"])
+
+                        conn.execute(
+                            """INSERT INTO challan_items (challan_id, lot_id, item_id, movement_id, lot_number, sku,
+                               item_name, unit, pack_unit, pack_qty_per, piece_nos, piece_count, qty, gross_weight, remarks)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (ch_id, lot["id"], lot["item_id"], mid, lot["lot_number"], lot["sku"], lot["item_name"],
+                             lot["unit"], lot["pack_unit"], lot["pack_qty_per"], p_range, len(pnos), lqty, gw, l_rem),
+                        )
+                    conn.execute("COMMIT")
+                    res = dict(conn.execute("SELECT * FROM challans WHERE id=?", (ch_id,)).fetchone())
+                    res["items"] = rows_to_dicts(conn.execute("SELECT * FROM challan_items WHERE challan_id=? ORDER BY id ASC", (ch_id,)).fetchall())
+                    return self._send_json(res, 201)
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+
             if path == "/api/reset-all":
                 conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM challan_items")
+                conn.execute("DELETE FROM challans")
                 conn.execute("DELETE FROM lot_pieces")
                 conn.execute("DELETE FROM physical_counts")
                 conn.execute("DELETE FROM process_logs")
@@ -2171,9 +2470,14 @@ class AppHandler(SimpleHTTPRequestHandler):
             if path == "/api/restore":
                 # Validate EVERYTHING before touching DB, then restore atomically!
                 settings, items, lots, movements, process_logs, counters, pcounts, lpieces = _validate_backup_payload(body)
+                lot_id_set = {l["id"] for l in lots}
+                item_id_set = {it["id"] for it in items}
+                challans_bk, challan_items_bk = _validate_challans(body.get("challans"), body.get("challan_items"), lot_id_set, item_id_set)
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     # Keep existing PIN hash/salt intact
+                    conn.execute("DELETE FROM challan_items")
+                    conn.execute("DELETE FROM challans")
                     conn.execute("DELETE FROM lot_pieces")
                     conn.execute("DELETE FROM physical_counts")
                     conn.execute("DELETE FROM process_logs")
@@ -2240,6 +2544,24 @@ class AppHandler(SimpleHTTPRequestHandler):
                             (lp["lot_id"], lp["piece_no"], lp["qty"], lp["status"], lp["movement_id"],
                              lp["dispatched_date"], lp["party_name"], lp["doc_ref"], lp["notes"]),
                         )
+                    for ch in challans_bk:
+                        conn.execute(
+                            """INSERT INTO challans (id, challan_no, challan_date, party_name, site_or_address, vehicle_no,
+                               driver_name, lr_no, invoice_ref, remarks, total_items, total_packs, total_gross_wt, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (ch["id"], ch["challan_no"], ch["challan_date"], ch["party_name"], ch["site_or_address"],
+                             ch["vehicle_no"], ch["driver_name"], ch["lr_no"], ch["invoice_ref"], ch["remarks"],
+                             ch["total_items"], ch["total_packs"], ch["total_gross_wt"], ch["created_at"]),
+                        )
+                    for ci in challan_items_bk:
+                        conn.execute(
+                            """INSERT INTO challan_items (id, challan_id, lot_id, item_id, movement_id, lot_number, sku,
+                               item_name, unit, pack_unit, pack_qty_per, piece_nos, piece_count, qty, gross_weight, remarks)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (ci["id"], ci["challan_id"], ci["lot_id"], ci["item_id"], ci["movement_id"], ci["lot_number"],
+                             ci["sku"], ci["item_name"], ci["unit"], ci["pack_unit"], ci["pack_qty_per"], ci["piece_nos"],
+                             ci["piece_count"], ci["qty"], ci["gross_weight"], ci["remarks"]),
+                        )
                     conn.execute("COMMIT")
                 except Exception:
                     conn.execute("ROLLBACK")
@@ -2293,6 +2615,31 @@ class AppHandler(SimpleHTTPRequestHandler):
                 )
                 conn.execute("COMMIT")
                 return self._send_json(dict(conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()))
+
+            if path.startswith("/api/challans/"):
+                cid = parse_int(path.split("/")[-1], "Challan ID", min_val=1)
+                conn.execute("BEGIN")
+                ch = conn.execute("SELECT * FROM challans WHERE id=?", (cid,)).fetchone()
+                if not ch:
+                    conn.execute("ROLLBACK")
+                    raise ValueError("Challan not found.")
+                conn.execute(
+                    """UPDATE challans SET invoice_ref=?, lr_no=?, vehicle_no=?, driver_name=?, site_or_address=?, remarks=?
+                       WHERE id=?""",
+                    (
+                        str(body.get("invoice_ref", ch["invoice_ref"])).strip(),
+                        str(body.get("lr_no", ch["lr_no"])).strip(),
+                        str(body.get("vehicle_no", ch["vehicle_no"])).strip(),
+                        str(body.get("driver_name", ch["driver_name"])).strip(),
+                        str(body.get("site_or_address", ch["site_or_address"])).strip(),
+                        str(body.get("remarks", ch["remarks"])).strip(),
+                        cid,
+                    ),
+                )
+                conn.execute("COMMIT")
+                res = dict(conn.execute("SELECT * FROM challans WHERE id=?", (cid,)).fetchone())
+                res["items"] = rows_to_dicts(conn.execute("SELECT * FROM challan_items WHERE challan_id=? ORDER BY id ASC", (cid,)).fetchall())
+                return self._send_json(res)
 
             if path.startswith("/api/lots/"):
                 lot_id = parse_int(path.split("/")[-1], "Lot ID", min_val=1)

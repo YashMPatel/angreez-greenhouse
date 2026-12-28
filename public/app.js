@@ -26,6 +26,11 @@ const state = {
   lastCreatedLot: null,
   outwardWfFilter: '',
   outwardCatFilter: '',
+  outwardSubTab: 'lots', // 'lots' | 'challans'
+  challans: [],
+  challanFrom: '',
+  challanTo: '',
+  challanQ: '',
   itemsWfFilter: '',
   itemsCatFilter: '',
 };
@@ -502,6 +507,11 @@ async function render() {
     main.innerHTML = renderInward();
   } else if (state.tab === 'outward') {
     await loadCore();
+    const cp = new URLSearchParams();
+    if (state.challanFrom) cp.set('from', state.challanFrom);
+    if (state.challanTo) cp.set('to', state.challanTo);
+    if (state.challanQ) cp.set('q', state.challanQ);
+    state.challans = await api(`/api/challans${cp.toString() ? '?' + cp.toString() : ''}`).catch(() => []);
     main.innerHTML = renderOutward();
   } else if (state.tab === 'workflows') {
     await loadCore();
@@ -867,12 +877,27 @@ function renderOutward() {
     `;
   }).join('');
 
+  const subBar = `
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
+      <div class="wf-tabs" style="margin:0;">
+        <button class="wf-tab ${state.outwardSubTab === 'lots' ? 'active' : ''}" style="${state.outwardSubTab === 'lots' ? 'background:#0f172a' : ''}" onclick="state.outwardSubTab='lots'; render()">📦 FIFO Lot Dispatch (${availLots.length})</button>
+        <button class="wf-tab ${state.outwardSubTab === 'challans' ? 'active' : ''}" style="${state.outwardSubTab === 'challans' ? 'background:#0284c7' : ''}" onclick="state.outwardSubTab='challans'; render()">📋 Dispatch Challans (${(state.challans || []).length})</button>
+      </div>
+      <button class="btn btn-success" style="padding:10px 16px;" onclick="openCreateChallanModal()">📋 + Create Dispatch Challan (Multi-Item)</button>
+    </div>
+  `;
+
+  if (state.outwardSubTab === 'challans') {
+    return subBar + renderChallanRegister();
+  }
+
   return `
+    ${subBar}
     <div class="card">
       <div class="card-header">
         <div>
           <h2>- FIFO Outward / Dispatch / Edit Physical Lots (${filtered.length})</h2>
-          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). Use <strong>Edit</strong> to adjust physical stock, packing details, or void a wrong lot. <em>(To add new stock, use the top <strong>+ Inward</strong> tab.)</em></p>
+          <p>Lots are sorted <strong>OLDEST FIRST</strong> and FIFO is enforced by the server (with optional override + reason). For <strong>multiple items in one truck</strong>, click <strong>+ Create Dispatch Challan</strong> above! <em>(New stock: top <strong>+ Inward</strong> tab.)</em></p>
         </div>
       </div>
       <div class="filter-bar">
@@ -888,6 +913,384 @@ function renderOutward() {
       </div>
     </div>
   `;
+}
+
+// ---------------- MULTI-ITEM DISPATCH CHALLAN & DATE-WISE REGISTER ----------------
+function renderChallanRegister() {
+  const list = state.challans || [];
+  const rows = list.map((c) => {
+    const items = c.items || [];
+    const summary = items.map((it) => {
+      const pcTxt = it.piece_nos ? ` [#${esc(it.piece_nos)} · ${it.piece_count} ${esc(it.pack_unit || 'pcs')}]` : '';
+      return `<div><strong>${esc(it.item_name)}</strong> (${esc(it.lot_number)}) — <strong>${fmtQty(it.qty)} ${esc(it.unit)}</strong>${pcTxt}</div>`;
+    }).join('');
+    return `
+      <tr>
+        <td style="white-space:nowrap;">${fmtDate(c.challan_date)}</td>
+        <td class="mono">${esc(c.challan_no)}</td>
+        <td><strong>${esc(c.party_name)}</strong>${c.site_or_address ? `<br><small class="muted">${esc(c.site_or_address)}</small>` : ''}</td>
+        <td style="min-width:250px; font-size:12px;">${summary || '<span class="muted">—</span>'}</td>
+        <td class="center">${c.total_items} item${c.total_items === 1 ? '' : 's'}${c.total_packs > 0 ? `<br><small class="muted">${c.total_packs} pcs/box</small>` : ''}${c.total_gross_wt > 0 ? `<br><small class="muted">${fmtQty(c.total_gross_wt)} Kg</small>` : ''}</td>
+        <td><small>${esc(c.vehicle_no || '—')}${c.lr_no ? `<br>LR: ${esc(c.lr_no)}` : ''}${c.driver_name ? `<br>${esc(c.driver_name)}` : ''}</small></td>
+        <td>${c.invoice_ref ? `<span class="badge b-ok">${esc(c.invoice_ref)}</span>` : '<span class="badge b-warn">Pending</span>'}<br><button class="btn btn-secondary btn-sm" style="margin-top:4px; padding:2px 7px; font-size:11px;" onclick="editChallanInvoice(${c.id})">${c.invoice_ref ? 'Edit Inv' : '+ Inv #'}</button></td>
+        <td>
+          <div class="btn-row" style="flex-wrap:nowrap;">
+            <button class="btn btn-primary btn-sm" onclick="printChallan(${c.id})">🖨️ PDF</button>
+            <button class="btn btn-secondary btn-sm" onclick="exportSingleChallanCSV(${c.id})">CSV</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  return `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>📋 Dispatch Challan Register (Date-Wise • ${list.length})</h2>
+          <p>Filter by date or search party/vehicle/item/invoice. Use <strong>🖨️ PDF</strong> to send to customer/driver or <strong>CSV</strong> to prepare your Sales Invoice.</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-secondary btn-sm" onclick="exportChallansRegisterCSV()">⬇️ Export Register CSV</button>
+        </div>
+      </div>
+      <div class="filter-bar">
+        <label style="font-size:12px; font-weight:700; display:flex; align-items:center; gap:4px;">From <input type="date" value="${esc(state.challanFrom)}" style="width:auto;" onchange="state.challanFrom=this.value; render()" /></label>
+        <label style="font-size:12px; font-weight:700; display:flex; align-items:center; gap:4px;">To <input type="date" value="${esc(state.challanTo)}" style="width:auto;" onchange="state.challanTo=this.value; render()" /></label>
+        <input placeholder="Search Challan #, Party, Item, Vehicle, Invoice..." value="${esc(state.challanQ)}" oninput="clearTimeout(window._chQ); window._chQ=setTimeout(()=>{state.challanQ=this.value; render();}, 300);" />
+        ${(state.challanFrom || state.challanTo || state.challanQ) ? `<button class="btn btn-secondary btn-sm" onclick="state.challanFrom=''; state.challanTo=''; state.challanQ=''; render()">Clear</button>` : ''}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Date</th><th>Challan #</th><th>Customer / Party</th><th>Items, Lots &amp; Boxes / Pieces</th><th class="center">Totals</th><th>Vehicle / LR</th><th>Sales Inv #</th><th>Print / Export</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="8" class="center muted">No dispatch challans yet. Click "📋 + Create Dispatch Challan (Multi-Item)" above!</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+async function openCreateChallanModal() {
+  const availLots = state.lots
+    .filter((l) => l.available_qty > 0 && !l.is_void)
+    .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id);
+  if (!availLots.length) return toast('No available stock lots to dispatch.', true);
+
+  window._chDraftLines = [{ lot_id: availLots[0].id, piece_nos: [], qty: '', gross_weight: '', remarks: '', fifo_override: false, override_reason: '', showPcs: false, pieces: null }];
+  window._chAvailLots = availLots;
+
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <h3>📋 Create Multi-Item Dispatch Challan</h3>
+        <div class="muted">Select multiple items &amp; exact boxes/pieces — deducts stock atomically and saves to Date-Wise Register.</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="closeModal()">✕</button>
+    </div>
+    <form onsubmit="submitCreateChallan(event)" class="form-grid">
+      <label class="field">Challan Date *<input id="dc-date" type="date" required value="${state.meta.today}" /></label>
+      <label class="field">Customer / Party Name *<input id="dc-party" required placeholder="e.g. Patel Agro Farms" /></label>
+      <label class="field">Site / Delivery Address<input id="dc-site" placeholder="Village / City / Site" /></label>
+      <label class="field">Vehicle / Truck #<input id="dc-veh" placeholder="e.g. GJ-05-XX-1234" /></label>
+      <label class="field">Driver Name<input id="dc-drv" placeholder="Optional" /></label>
+      <label class="field">LR / Transport #<input id="dc-lr" placeholder="Optional" /></label>
+      <label class="field">Custom Challan # (Blank = Auto)<input id="dc-no" placeholder="Auto: DC-YYMM-001" /></label>
+      <label class="field">Sales Invoice # (Optional / Later)<input id="dc-inv" placeholder="Link once invoiced" /></label>
+      <div class="full" style="border:1.5px solid #cbd5e1; border-radius:10px; padding:10px; background:#f8fafc;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+          <strong>Item / Lot Lines (Select Boxes / Pieces &amp; Qty)</strong>
+          <button type="button" class="btn btn-primary btn-sm" onclick="addChallanLine()">+ Add Item / Lot</button>
+        </div>
+        <div id="dc-lines-wrap" style="display:grid; gap:10px;"></div>
+      </div>
+      <div class="full info-bar" id="dc-totals-bar" style="margin:0; font-weight:800;">Total Lines: 1 · Total Packs/Boxes: 0 · Total Gross Wt: 0 Kg</div>
+      <label class="field full">Challan Remarks / Weighbridge Note<input id="dc-rem" placeholder="e.g. Empty truck 4200 Kg, Loaded 5850 Kg" /></label>
+      <div class="full btn-row" style="justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-success" style="padding:10px 18px;">Create Challan &amp; Deduct Stock</button>
+      </div>
+    </form>
+  `);
+  const card = document.getElementById('modal-card');
+  if (card) card.classList.add('ug-modal-wide');
+  renderChallanLines();
+}
+
+function addChallanLine() {
+  const lots = window._chAvailLots || [];
+  if (!lots.length) return;
+  window._chDraftLines.push({ lot_id: lots[0].id, piece_nos: [], qty: '', gross_weight: '', remarks: '', fifo_override: false, override_reason: '', showPcs: false, pieces: null });
+  renderChallanLines();
+}
+
+function removeChallanLine(idx) {
+  if (window._chDraftLines.length <= 1) return toast('At least 1 item line is required.', true);
+  window._chDraftLines.splice(idx, 1);
+  renderChallanLines();
+}
+
+async function toggleChallanLinePcs(idx) {
+  const ln = window._chDraftLines[idx];
+  if (!ln) return;
+  ln.showPcs = !ln.showPcs;
+  if (ln.showPcs && ln.pieces === null) {
+    try {
+      const pData = await api(`/api/lots/${ln.lot_id}/pieces`);
+      ln.pieces = pData.pieces || [];
+    } catch { ln.pieces = []; }
+  }
+  renderChallanLines();
+}
+
+function onChallanLineLotChange(idx, newLotId) {
+  const ln = window._chDraftLines[idx];
+  if (!ln) return;
+  ln.lot_id = Number(newLotId);
+  ln.piece_nos = [];
+  ln.qty = '';
+  ln.pieces = null;
+  ln.showPcs = false;
+  ln.fifo_override = false;
+  ln.override_reason = '';
+  renderChallanLines();
+}
+
+function toggleChallanPiece(idx, pno) {
+  const ln = window._chDraftLines[idx];
+  if (!ln) return;
+  const set = new Set(ln.piece_nos || []);
+  if (set.has(pno)) set.delete(pno); else set.add(pno);
+  ln.piece_nos = [...set].sort((a, b) => a - b);
+  if (ln.piece_nos.length && Array.isArray(ln.pieces)) {
+    const sum = ln.pieces.filter((p) => ln.piece_nos.includes(p.piece_no)).reduce((s, p) => s + Number(p.qty || 0), 0);
+    ln.qty = String(Math.round(sum * 1000) / 1000);
+  }
+  renderChallanLines();
+}
+
+function applyChallanPieceRange(idx, text) {
+  const ln = window._chDraftLines[idx];
+  if (!ln || !Array.isArray(ln.pieces)) return;
+  const valid = new Set(ln.pieces.filter((p) => p.status === 'IN_STOCK').map((p) => p.piece_no));
+  ln.piece_nos = parsePieceRangeInput(text).filter((n) => valid.has(n));
+  if (ln.piece_nos.length) {
+    const sum = ln.pieces.filter((p) => ln.piece_nos.includes(p.piece_no)).reduce((s, p) => s + Number(p.qty || 0), 0);
+    ln.qty = String(Math.round(sum * 1000) / 1000);
+  }
+  updateChallanTotals();
+  document.querySelectorAll(`[data-dc-line="${idx}"] button[data-pno]`).forEach((btn) => {
+    const pno = Number(btn.dataset.pno);
+    const isSel = ln.piece_nos.includes(pno);
+    btn.style.background = isSel ? '#0f172a' : '#dcfce7';
+    btn.style.color = isSel ? '#fff' : '#166534';
+    btn.style.borderColor = isSel ? '#0f172a' : '#86efac';
+  });
+  const qEl = document.getElementById(`dc-qty-${idx}`);
+  if (qEl && ln.piece_nos.length) qEl.value = ln.qty;
+}
+
+function renderChallanLines() {
+  const wrap = document.getElementById('dc-lines-wrap');
+  if (!wrap) return;
+  const lots = window._chAvailLots || [];
+  const oldestMap = oldestLotMap();
+
+  wrap.innerHTML = window._chDraftLines.map((ln, idx) => {
+    const lot = lots.find((l) => l.id === ln.lot_id) || lots[0];
+    const oldest = oldestMap[lot.item_id];
+    const needsOv = oldest && oldest.id !== lot.id;
+    const opts = lots.map((l) => `<option value="${l.id}" ${l.id === lot.id ? 'selected' : ''}>${esc(l.lot_number)} — ${esc(l.item_name)} (Avail ${fmtQty(l.available_qty)} ${esc(l.unit)}${l.pieces_total ? ` · ${l.pieces_in_stock} pcs` : ''})</option>`).join('');
+    const pcsHtml = ln.showPcs ? (
+      ln.pieces && ln.pieces.length ? `
+        <div style="margin-top:6px; background:#fff; border:1px solid #cbd5e1; border-radius:8px; padding:8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+            <small><strong>Pick /1, /2, /3…</strong> (${ln.piece_nos.length ? `Selected: #${esc(formatPieceRanges(ln.piece_nos))}` : 'None selected'})</small>
+            <input placeholder="Quick e.g. 1,2,7-9" style="width:140px; padding:3px 6px; font-size:11.5px;" value="${esc(formatPieceRanges(ln.piece_nos))}" oninput="applyChallanPieceRange(${idx}, this.value)" />
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:4px; max-height:110px; overflow-y:auto;">
+            ${ln.pieces.map((p) => {
+              const isOut = p.status !== 'IN_STOCK';
+              const isSel = ln.piece_nos.includes(p.piece_no);
+              return `<button type="button" data-pno="${p.piece_no}" ${isOut ? 'disabled' : `onclick="toggleChallanPiece(${idx}, ${p.piece_no})"`}
+                class="btn btn-sm" style="padding:3px 7px; font-size:11px; border:1px solid; ${isOut ? 'opacity:0.4; text-decoration:line-through; background:#fee2e2; color:#991b1b; border-color:#fca5a5;' : isSel ? 'background:#0f172a; color:#fff; border-color:#0f172a;' : 'background:#dcfce7; color:#166534; border-color:#86efac;'}">
+                /${p.piece_no} (${fmtQty(p.qty)})
+              </button>`;
+            }).join('')}
+          </div>
+        </div>` : `<div style="margin-top:6px; font-size:11.5px; color:#64748b;">No numbered pieces on this lot — enter Qty directly below.</div>`
+    ) : '';
+
+    return `
+      <div data-dc-line="${idx}" style="background:#fff; border:1px solid ${needsOv ? '#f59e0b' : '#cbd5e1'}; border-radius:9px; padding:9px;">
+        <div style="display:grid; grid-template-columns: 2.5fr 1fr 0.9fr auto; gap:6px; align-items:end;">
+          <label class="field" style="font-size:11.5px;">Item / Lot #${idx + 1}
+            <select onchange="onChallanLineLotChange(${idx}, this.value)">${opts}</select>
+          </label>
+          <label class="field" style="font-size:11.5px;">Qty (${esc(lot.unit)})
+            <input id="dc-qty-${idx}" type="number" step="0.001" min="0.001" max="${lot.available_qty}" required value="${esc(ln.qty)}" placeholder="Qty" oninput="window._chDraftLines[${idx}].qty=this.value; updateChallanTotals()" />
+          </label>
+          <label class="field" style="font-size:11.5px;">Gross Wt (Kg)
+            <input type="number" step="0.01" min="0" value="${esc(ln.gross_weight)}" placeholder="Opt." oninput="window._chDraftLines[${idx}].gross_weight=this.value; updateChallanTotals()" />
+          </label>
+          <div style="display:flex; gap:4px;">
+            ${lot.pieces_total > 0 ? `<button type="button" class="btn btn-primary btn-sm" onclick="toggleChallanLinePcs(${idx})">${ln.showPcs ? 'Hide' : `Pcs${ln.piece_nos.length ? ` (${ln.piece_nos.length})` : ''}`}</button>` : ''}
+            <button type="button" class="btn btn-danger btn-sm" onclick="removeChallanLine(${idx})">✕</button>
+          </div>
+        </div>
+        ${needsOv ? `
+          <div style="margin-top:6px; background:#fef3c7; border-radius:6px; padding:5px 8px; font-size:11.5px; color:#92400e; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+            <span>⚠️ Older lot <code>${esc(oldest.lot_number)}</code> (${fmtQty(oldest.available_qty)}) exists!</span>
+            <label style="display:inline-flex; align-items:center; gap:4px; font-weight:800; cursor:pointer;"><input type="checkbox" style="width:auto;" ${ln.fifo_override ? 'checked' : ''} onchange="window._chDraftLines[${idx}].fifo_override=this.checked" /> Override FIFO</label>
+            <input placeholder="Reason" style="flex:1; min-width:140px; padding:3px 6px; font-size:11.5px;" value="${esc(ln.override_reason)}" oninput="window._chDraftLines[${idx}].override_reason=this.value" />
+          </div>` : ''}
+        ${pcsHtml}
+      </div>
+    `;
+  }).join('');
+  updateChallanTotals();
+}
+
+function updateChallanTotals() {
+  const bar = document.getElementById('dc-totals-bar');
+  if (!bar) return;
+  const lines = window._chDraftLines || [];
+  const totalPcs = lines.reduce((s, l) => s + (l.piece_nos ? l.piece_nos.length : 0), 0);
+  const totalGw = lines.reduce((s, l) => s + Number(l.gross_weight || 0), 0);
+  bar.textContent = `Total Lines: ${lines.length}  ·  Total Boxes/Pieces Selected: ${totalPcs}  ·  Total Gross Wt: ${fmtQty(totalGw)} Kg`;
+}
+
+async function submitCreateChallan(e) {
+  e.preventDefault();
+  const payload = {
+    challan_date: document.getElementById('dc-date').value,
+    party_name: document.getElementById('dc-party').value.trim(),
+    site_or_address: document.getElementById('dc-site').value.trim(),
+    vehicle_no: document.getElementById('dc-veh').value.trim(),
+    driver_name: document.getElementById('dc-drv').value.trim(),
+    lr_no: document.getElementById('dc-lr').value.trim(),
+    challan_no: document.getElementById('dc-no').value.trim(),
+    invoice_ref: document.getElementById('dc-inv').value.trim(),
+    remarks: document.getElementById('dc-rem').value.trim(),
+    lines: window._chDraftLines.map((l) => ({
+      lot_id: l.lot_id,
+      piece_nos: l.piece_nos || [],
+      qty: l.qty === '' ? null : Number(l.qty),
+      gross_weight: Number(l.gross_weight || 0),
+      fifo_override: !!l.fifo_override,
+      override_reason: (l.override_reason || '').trim(),
+    })),
+  };
+  try {
+    const ch = await api('/api/challans', { method: 'POST', body: JSON.stringify(payload) });
+    closeModal();
+    state.outwardSubTab = 'challans';
+    toast(`Created Challan ${ch.challan_no} (${ch.total_items} items)!`);
+    await render();
+    if (confirm(`Challan ${ch.challan_no} saved & stock deducted!\nOpen Print / Save PDF now?`)) {
+      printChallan(ch.id);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function editChallanInvoice(id) {
+  const ch = (state.challans || []).find((x) => x.id === id);
+  if (!ch) return;
+  const inv = prompt(`Enter Sales Invoice # for Challan ${ch.challan_no} (${ch.party_name}):`, ch.invoice_ref || '');
+  if (inv === null) return;
+  try {
+    await api(`/api/challans/${id}`, { method: 'PUT', body: JSON.stringify({ invoice_ref: inv.trim() }) });
+    toast(`Linked Invoice # to ${ch.challan_no}`);
+    await render();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function printChallan(id) {
+  try {
+    const ch = await api(`/api/challans/${id}`);
+    const s = state.meta.settings || {};
+    const cname = companyName();
+    const rows = (ch.items || []).map((it, i) => `
+      <tr>
+        <td class="center">${i + 1}</td>
+        <td><strong>${esc(it.item_name)}</strong><br><small>${esc(it.sku)}</small></td>
+        <td class="mono">${esc(it.lot_number)}</td>
+        <td>${it.pack_unit && it.pack_qty_per > 0 ? `1 ${esc(it.pack_unit)} = ${fmtQty(it.pack_qty_per)} ${esc(it.unit)}` : '—'}</td>
+        <td>${it.piece_nos ? `<strong>#${esc(it.piece_nos)}</strong> (${it.piece_count} ${esc(it.pack_unit || 'pcs')})` : '—'}</td>
+        <td class="right"><strong>${fmtQty(it.qty)}</strong> ${esc(it.unit)}</td>
+        <td class="right">${it.gross_weight > 0 ? fmtQty(it.gross_weight) : '—'}</td>
+      </tr>
+    `).join('');
+    document.getElementById('print-area').innerHTML = `
+      <div class="stmt-print dc-print">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; border-bottom:2px solid #0f172a; padding-bottom:8px; margin-bottom:10px;">
+          <div>
+            <h2 style="margin:0; font-size:19px;">${esc(cname)}</h2>
+            ${s.address ? `<div style="font-size:10.5px;">${esc(s.address)}</div>` : ''}
+            <div style="font-size:10.5px;">${s.phone ? `Ph: ${esc(s.phone)}` : ''}${s.phone && s.email ? ' &nbsp;|&nbsp; ' : ''}${s.email ? `Email: ${esc(s.email)}` : ''}</div>
+          </div>
+          <div style="text-align:right;">
+            <div style="background:#0f172a; color:#fff; padding:4px 12px; font-weight:900; font-size:13px; border-radius:4px;">DISPATCH CHALLAN</div>
+            <div style="font-size:12px; margin-top:4px;"><strong>${esc(ch.challan_no)}</strong></div>
+            <div style="font-size:11px;">Date: <strong>${fmtDate(ch.challan_date)}</strong></div>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:1.3fr 1fr; gap:10px; border:1px solid #94a3b8; padding:8px; margin-bottom:10px; font-size:11px;">
+          <div>
+            <div><strong>Customer / Party:</strong> ${esc(ch.party_name)}</div>
+            ${ch.site_or_address ? `<div><strong>Site / Address:</strong> ${esc(ch.site_or_address)}</div>` : ''}
+            ${ch.invoice_ref ? `<div><strong>Sales Invoice #:</strong> ${esc(ch.invoice_ref)}</div>` : '<div><strong>Sales Invoice #:</strong> ___________________</div>'}
+          </div>
+          <div>
+            <div><strong>Vehicle #:</strong> ${esc(ch.vehicle_no || '—')}</div>
+            <div><strong>Driver:</strong> ${esc(ch.driver_name || '—')}</div>
+            <div><strong>LR #:</strong> ${esc(ch.lr_no || '—')}</div>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>#</th><th>Item Name / SKU</th><th>Lot #</th><th>Packing</th><th>Boxes / Pieces</th><th class="right">Qty</th><th class="right">Gross Wt (Kg)</th></tr></thead>
+          <tbody>${rows}</tbody>
+          <tfoot>
+            <tr style="background:#f1f5f9; font-weight:800;">
+              <td colspan="4" class="right">TOTAL (${ch.total_items} Items)</td>
+              <td>${ch.total_packs > 0 ? `${ch.total_packs} pcs/box` : '—'}</td>
+              <td class="right">—</td>
+              <td class="right">${ch.total_gross_wt > 0 ? `${fmtQty(ch.total_gross_wt)} Kg` : '—'}</td>
+            </tr>
+          </tfoot>
+        </table>
+        ${ch.remarks ? `<div style="margin-top:8px; font-size:11px;"><strong>Remarks / Weighbridge:</strong> ${esc(ch.remarks)}</div>` : ''}
+        <div class="stmt-sigs">
+          <div class="stmt-sig-box">Prepared By</div>
+          <div class="stmt-sig-box">Driver / Receiver Sign</div>
+          <div class="stmt-sig-box">Authorized Signatory</div>
+        </div>
+      </div>
+    `;
+    printWithTitle(`Challan_${ch.challan_no}_${ch.party_name}_${ch.challan_date}`);
+  } catch (err) { toast(err.message, true); }
+}
+
+function exportSingleChallanCSV(id) {
+  const ch = (state.challans || []).find((x) => x.id === id);
+  if (!ch) return;
+  const csv = [
+    ['Challan No', 'Date', 'Customer', 'Site', 'Vehicle', 'Driver', 'LR No', 'Invoice Ref', 'SKU', 'Item', 'Lot No', 'Packing', 'Pieces/Boxes', 'Piece Count', 'Qty', 'Unit', 'Gross Wt (Kg)', 'Remarks'].map(csvCell).join(','),
+    ...(ch.items || []).map((it) => [ch.challan_no, ch.challan_date, ch.party_name, ch.site_or_address, ch.vehicle_no, ch.driver_name, ch.lr_no, ch.invoice_ref, it.sku, it.item_name, it.lot_number, it.pack_unit && it.pack_qty_per ? `1 ${it.pack_unit}=${it.pack_qty_per}` : '', it.piece_nos, Number(it.piece_count || 0), Number(it.qty || 0), it.unit, Number(it.gross_weight || 0), it.remarks || ch.remarks].map(csvCell).join(',')),
+  ].join('\n');
+  downloadBlob(csv, `Challan_${ch.challan_no}_${ch.challan_date}.csv`, 'text/csv;charset=utf-8');
+}
+
+function exportChallansRegisterCSV() {
+  const rows = [];
+  (state.challans || []).forEach((ch) => {
+    (ch.items || []).forEach((it) => {
+      rows.push([ch.challan_date, ch.challan_no, ch.party_name, ch.site_or_address, ch.vehicle_no, ch.lr_no, ch.invoice_ref, it.sku, it.item_name, it.lot_number, it.piece_nos, Number(it.piece_count || 0), Number(it.qty || 0), it.unit, Number(it.gross_weight || 0)].map(csvCell).join(','));
+    });
+  });
+  const csv = [['Date', 'Challan No', 'Customer', 'Site', 'Vehicle', 'LR No', 'Sales Invoice #', 'SKU', 'Item', 'Lot No', 'Pieces/Boxes', 'Piece Count', 'Qty', 'Unit', 'Gross Wt (Kg)'].map(csvCell).join(','), ...rows].join('\n');
+  downloadBlob(csv, `Umapati_Dispatch_Challan_Register_${state.meta.today}.csv`, 'text/csv;charset=utf-8');
 }
 
 async function openOutwardModal(lotId) {

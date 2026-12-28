@@ -184,8 +184,10 @@
       process_logs: [],
       physical_counts: [],
       lot_pieces: [],
+      challans: [],
+      challan_items: [],
       counters: {},
-      seq: { items: 0, lots: 0, movements: 0, process_logs: 0 },
+      seq: { items: 0, lots: 0, movements: 0, process_logs: 0, challans: 0, challan_items: 0 },
     };
     if (!empty && window.UMAPATI_INITIAL_DATA) {
       return normalizeAndValidateBackup(window.UMAPATI_INITIAL_DATA);
@@ -417,6 +419,58 @@
       };
     });
 
+    const rawCh = body.challans || [];
+    const rawCi = body.challan_items || [];
+    if (!Array.isArray(rawCh) || !Array.isArray(rawCi)) throw new Error("Backup 'challans'/'challan_items' must be arrays.");
+    const chIds = new Set(), chNos = new Set();
+    const challans = rawCh.map((c) => {
+      const id = parseIntStrict(c.id, 'challan.id', { min: 1 });
+      const challan_no = String(c.challan_no || '').trim().toUpperCase();
+      if (!challan_no || chIds.has(id) || chNos.has(challan_no)) throw new Error(`Invalid/duplicate challan: ${challan_no}`);
+      chIds.add(id); chNos.add(challan_no);
+      return {
+        id, challan_no,
+        challan_date: parseIsoDate(c.challan_date, `challan ${challan_no} date`),
+        party_name: String(c.party_name || '').trim(),
+        site_or_address: String(c.site_or_address || '').trim(),
+        vehicle_no: String(c.vehicle_no || '').trim(),
+        driver_name: String(c.driver_name || '').trim(),
+        lr_no: String(c.lr_no || '').trim(),
+        invoice_ref: String(c.invoice_ref || '').trim(),
+        remarks: String(c.remarks || '').trim(),
+        total_items: parseIntStrict(c.total_items ?? 0, 'challan.total_items', { min: 0, def: 0 }),
+        total_packs: parseIntStrict(c.total_packs ?? 0, 'challan.total_packs', { min: 0, def: 0 }),
+        total_gross_wt: parseFiniteNum(c.total_gross_wt ?? 0, 'challan.total_gross_wt', { min: 0, def: 0 }),
+        created_at: String(c.created_at || nowIso()),
+      };
+    });
+    const ciIds = new Set();
+    const challan_items = rawCi.map((ci) => {
+      const id = parseIntStrict(ci.id, 'challan_item.id', { min: 1 });
+      const challan_id = parseIntStrict(ci.challan_id, 'challan_item.challan_id', { min: 1 });
+      const lot_id = parseIntStrict(ci.lot_id, 'challan_item.lot_id', { min: 1 });
+      const item_id = parseIntStrict(ci.item_id, 'challan_item.item_id', { min: 1 });
+      if (ciIds.has(id) || !chIds.has(challan_id) || !lotIds.has(lot_id) || !itemIds.has(item_id)) {
+        throw new Error(`Invalid challan_item #${id} reference.`);
+      }
+      ciIds.add(id);
+      return {
+        id, challan_id, lot_id, item_id,
+        movement_id: parseIntStrict(ci.movement_id, 'challan_item.movement_id', { min: 1, allowNull: true }),
+        lot_number: String(ci.lot_number || '').trim(),
+        sku: String(ci.sku || '').trim(),
+        item_name: String(ci.item_name || '').trim(),
+        unit: String(ci.unit || '').trim(),
+        pack_unit: String(ci.pack_unit || '').trim(),
+        pack_qty_per: parseFiniteNum(ci.pack_qty_per ?? 0, 'challan_item.pack_qty_per', { min: 0, def: 0 }),
+        piece_nos: String(ci.piece_nos || '').trim(),
+        piece_count: parseIntStrict(ci.piece_count ?? 0, 'challan_item.piece_count', { min: 0, def: 0 }),
+        qty: parseFiniteNum(ci.qty ?? 0, 'challan_item.qty', { min: 0, def: 0 }),
+        gross_weight: parseFiniteNum(ci.gross_weight ?? 0, 'challan_item.gross_weight', { min: 0, def: 0 }),
+        remarks: String(ci.remarks || '').trim(),
+      };
+    });
+
     return {
       schema_version: SCHEMA_VERSION,
       settings,
@@ -426,12 +480,16 @@
       process_logs,
       physical_counts,
       lot_pieces,
+      challans,
+      challan_items,
       counters,
       seq: {
         items: Math.max(0, ...items.map((x) => x.id || 0)),
         lots: Math.max(0, ...lots.map((x) => x.id || 0)),
         movements: Math.max(0, ...movements.map((x) => x.id || 0)),
         process_logs: Math.max(0, ...process_logs.map((x) => x.id || 0)),
+        challans: Math.max(0, ...challans.map((x) => x.id || 0)),
+        challan_items: Math.max(0, ...challan_items.map((x) => x.id || 0)),
       },
     };
   }
@@ -489,6 +547,11 @@
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed.physical_counts)) parsed.physical_counts = [];
         if (!Array.isArray(parsed.lot_pieces)) parsed.lot_pieces = [];
+        if (!Array.isArray(parsed.challans)) parsed.challans = [];
+        if (!Array.isArray(parsed.challan_items)) parsed.challan_items = [];
+        if (!parsed.seq) parsed.seq = { items: 0, lots: 0, movements: 0, process_logs: 0, challans: 0, challan_items: 0 };
+        if (parsed.seq.challans === undefined) parsed.seq.challans = Math.max(0, ...parsed.challans.map((x) => x.id || 0));
+        if (parsed.seq.challan_items === undefined) parsed.seq.challan_items = Math.max(0, ...parsed.challan_items.map((x) => x.id || 0));
         return parsed;
       }
     } catch {}
@@ -664,6 +727,25 @@
         const pieces = (db.lot_pieces || []).filter((p) => p.lot_id === lotId).sort((a, b) => a.piece_no - b.piece_no);
         return { lot: enrichLot(db, lot), pieces };
       }
+      if (path === '/api/challans') {
+        const dtFrom = (qs.get('from') || '').trim();
+        const dtTo = (qs.get('to') || '').trim();
+        const q = (qs.get('q') || '').trim().toLowerCase();
+        if (dtFrom) parseIsoDate(dtFrom, 'from date');
+        if (dtTo) parseIsoDate(dtTo, 'to date');
+        const allCh = (db.challans || []).slice().sort((a, b) => b.challan_date.localeCompare(a.challan_date) || b.id - a.id);
+        const allCi = db.challan_items || [];
+        return allCh
+          .filter((c) => (!dtFrom || c.challan_date >= dtFrom) && (!dtTo || c.challan_date <= dtTo))
+          .map((c) => ({ ...c, items: allCi.filter((ci) => ci.challan_id === c.id) }))
+          .filter((c) => !q || (c.challan_no + ' ' + c.party_name + ' ' + c.vehicle_no + ' ' + c.lr_no + ' ' + c.invoice_ref + ' ' + c.items.map((i) => i.item_name + ' ' + i.lot_number + ' ' + i.sku).join(' ')).toLowerCase().includes(q));
+      }
+      if (path.startsWith('/api/challans/')) {
+        const cid = parseIntStrict(path.split('/')[3], 'Challan ID', { min: 1 });
+        const ch = (db.challans || []).find((x) => x.id === cid);
+        if (!ch) throw new Error('Challan not found.');
+        return { ...ch, items: (db.challan_items || []).filter((ci) => ci.challan_id === cid) };
+      }
       if (path === '/api/backup') {
         return {
           schema_version: SCHEMA_VERSION, exported_at: n,
@@ -671,6 +753,8 @@
           movements: db.movements, process_logs: db.process_logs,
           physical_counts: db.physical_counts || [],
           lot_pieces: db.lot_pieces || [],
+          challans: db.challans || [],
+          challan_items: db.challan_items || [],
           counters: db.counters,
         };
       }
@@ -1103,6 +1187,120 @@
         saveDb(db);
         return { ok: true };
       }
+      if (path === '/api/challans') {
+        const chDate = parseIsoDate(body.challan_date, 'Challan Date', localToday());
+        const party = String(body.party_name || '').trim();
+        if (!party) throw new Error('Customer / Party Name is required.');
+        const lines = body.lines || [];
+        if (!Array.isArray(lines) || !lines.length) throw new Error('Add at least one item / lot line to the challan.');
+        if (!Array.isArray(db.challans)) db.challans = [];
+        if (!Array.isArray(db.challan_items)) db.challan_items = [];
+        if (!Array.isArray(db.lot_pieces)) db.lot_pieces = [];
+
+        const aggQty = {};
+        const seenPcs = {};
+        const prepared = [];
+        lines.forEach((ln, idx) => {
+          const lid = parseIntStrict(ln.lot_id, `Line #${idx + 1} Lot`, { min: 1 });
+          const lot = db.lots.find((x) => x.id === lid);
+          if (!lot || lot.is_void) throw new Error(`Line #${idx + 1}: Lot not found or voided.`);
+          const it = db.items.find((x) => x.id === lot.item_id) || {};
+          const pnos = Array.isArray(ln.piece_nos) && ln.piece_nos.length
+            ? [...new Set(ln.piece_nos.map((p) => parseIntStrict(p, `Line #${idx + 1} piece_no`, { min: 1 })))].sort((a, b) => a - b)
+            : [];
+          const gw = parseFiniteNum(ln.gross_weight, `Line #${idx + 1} gross_weight`, { min: 0, def: 0 });
+          let lRem = String(ln.remarks || '').trim();
+          const fifoOv = !!(ln.fifo_override || body.fifo_override);
+          const ovReason = String(ln.override_reason || body.override_reason || '').trim();
+          let selPieces = [];
+          let lqty;
+          if (pnos.length) {
+            if (!seenPcs[lid]) seenPcs[lid] = new Set();
+            const dup = pnos.filter((p) => seenPcs[lid].has(p));
+            if (dup.length) throw new Error(`Line #${idx + 1}: Duplicate piece(s) on ${lot.lot_number}: ${formatPieceRanges(dup)}`);
+            pnos.forEach((p) => seenPcs[lid].add(p));
+            selPieces = pnos.map((pno) => {
+              const pr = db.lot_pieces.find((x) => x.lot_id === lid && x.piece_no === pno);
+              if (!pr) throw new Error(`Line #${idx + 1}: Piece #${pno} not found on ${lot.lot_number}.`);
+              if (pr.status !== 'IN_STOCK') throw new Error(`Line #${idx + 1}: Piece #${pno} already dispatched on ${lot.lot_number}.`);
+              return pr;
+            });
+            const reqQ = parseFiniteNum(ln.qty, `Line #${idx + 1} qty`, { min: 0.001, allowNull: true });
+            lqty = reqQ !== null ? reqQ : round3(selPieces.reduce((s, r) => s + Number(r.qty || 0), 0));
+          } else {
+            lqty = parseFiniteNum(ln.qty, `Line #${idx + 1} qty`, { min: 0.001 });
+          }
+          aggQty[lid] = round3((aggQty[lid] || 0) + lqty);
+          if (aggQty[lid] > Number(lot.available_qty) + 1e-6) {
+            throw new Error(`Line #${idx + 1}: Insufficient stock in ${lot.lot_number}. Requested: ${aggQty[lid]}, Available: ${lot.available_qty}`);
+          }
+          const oldest = db.lots
+            .filter((x) => x.item_id === lot.item_id && x.available_qty > 0 && !x.is_void)
+            .sort((a, b) => a.received_date.localeCompare(b.received_date) || a.id - b.id)[0];
+          if (oldest && oldest.id !== lot.id) {
+            const reasonText = ovReason || lRem || String(body.remarks || '').trim();
+            if (!fifoOv || !reasonText) {
+              throw new Error(`FIFO rule on ${lot.lot_number}: older lot ${oldest.lot_number} (${oldest.received_date}, avail ${oldest.available_qty}) must be dispatched first (or tick Override FIFO with a reason).`);
+            }
+            lRem = `[FIFO OVERRIDE (oldest: ${oldest.lot_number}): ${reasonText}] ${lRem}`.trim();
+          }
+          prepared.push({ lot, it, pnos, selPieces, lqty, gw, lRem });
+        });
+
+        const ym = chDate.slice(0, 7).replace('-', '').slice(2);
+        const prefix = `DC-${ym}`;
+        const customNo = String(body.challan_no || '').trim().toUpperCase();
+        if (customNo && db.challans.some((c) => c.challan_no === customNo)) throw new Error(`Challan # ${customNo} already exists.`);
+        const challan_no = customNo || (() => { db.counters[prefix] = (db.counters[prefix] || 0) + 1; return `${prefix}-${String(db.counters[prefix]).padStart(3, '0')}`; })();
+        const vehicle = String(body.vehicle_no || '').trim();
+        const ch = {
+          id: ++db.seq.challans, challan_no, challan_date: chDate, party_name: party,
+          site_or_address: String(body.site_or_address || '').trim(),
+          vehicle_no: vehicle,
+          driver_name: String(body.driver_name || '').trim(),
+          lr_no: String(body.lr_no || '').trim(),
+          invoice_ref: String(body.invoice_ref || '').trim(),
+          remarks: String(body.remarks || '').trim(),
+          total_items: prepared.length,
+          total_packs: prepared.reduce((s, x) => s + x.pnos.length, 0),
+          total_gross_wt: round3(prepared.reduce((s, x) => s + x.gw, 0)),
+          created_at: n,
+        };
+        db.challans.push(ch);
+        const chItems = [];
+        prepared.forEach(({ lot, it, pnos, selPieces, lqty, gw, lRem }) => {
+          const oldStage = lot.stage;
+          lot.available_qty = round3(Math.max(0, Number(lot.available_qty) - lqty));
+          lot.is_open = (lot.available_qty > 0 && lot.available_qty < Number(lot.initial_qty)) ? 1 : 0;
+          if (lot.available_qty === 0) lot.stage = lot.workflow === 'TD' ? 'Outward' : 'Dispatched';
+          const pRange = pnos.length ? formatPieceRanges(pnos) : '';
+          let mRem = `Challan ${challan_no}`;
+          if (pRange) mRem += ` [Pieces: ${pRange}]`;
+          if (lRem) mRem += ` | ${lRem}`;
+          const mid = ++db.seq.movements;
+          db.movements.push({
+            id: mid, movement_date: chDate, lot_id: lot.id, item_id: lot.item_id, workflow: lot.workflow,
+            direction: 'OUTWARD', stage_from: oldStage, stage_to: 'Outward / Dispatch',
+            qty_in: 0, qty_out: lqty, wastage_qty: 0, party_or_operator: party, doc_ref: challan_no, vehicle_no: vehicle, remarks: mRem, created_at: n,
+          });
+          if (selPieces.length) {
+            selPieces.forEach((pr) => {
+              pr.status = 'DISPATCHED'; pr.movement_id = mid; pr.dispatched_date = chDate; pr.party_name = party; pr.doc_ref = challan_no;
+            });
+            syncLotPackCountsFromPieces(db, lot);
+          }
+          const ci = {
+            id: ++db.seq.challan_items, challan_id: ch.id, lot_id: lot.id, item_id: lot.item_id, movement_id: mid,
+            lot_number: lot.lot_number, sku: it.sku || '', item_name: it.name || '', unit: it.unit || '',
+            pack_unit: lot.pack_unit || '', pack_qty_per: Number(lot.pack_qty_per || 0),
+            piece_nos: pRange, piece_count: pnos.length, qty: lqty, gross_weight: gw, remarks: lRem,
+          };
+          db.challan_items.push(ci);
+          chItems.push(ci);
+        });
+        saveDb(db);
+        return { ...ch, items: chItems };
+      }
       if (path === '/api/reset-all') { saveDb(freshDb(true)); return { ok: true }; }
       if (path === '/api/load-demo') {
         if (!db.items.length) {
@@ -1145,6 +1343,21 @@
           rack_default: String(body.rack_default ?? it.rack_default).trim(),
         });
         saveDb(db); return it;
+      }
+      if (path.startsWith('/api/challans/')) {
+        const cid = parseIntStrict(path.split('/').pop(), 'Challan ID', { min: 1 });
+        const ch = (db.challans || []).find((x) => x.id === cid);
+        if (!ch) throw new Error('Challan not found.');
+        Object.assign(ch, {
+          invoice_ref: String(body.invoice_ref ?? ch.invoice_ref ?? '').trim(),
+          lr_no: String(body.lr_no ?? ch.lr_no ?? '').trim(),
+          vehicle_no: String(body.vehicle_no ?? ch.vehicle_no ?? '').trim(),
+          driver_name: String(body.driver_name ?? ch.driver_name ?? '').trim(),
+          site_or_address: String(body.site_or_address ?? ch.site_or_address ?? '').trim(),
+          remarks: String(body.remarks ?? ch.remarks ?? '').trim(),
+        });
+        saveDb(db);
+        return { ...ch, items: (db.challan_items || []).filter((ci) => ci.challan_id === cid) };
       }
       if (path.startsWith('/api/lots/')) {
         const id = parseIntStrict(path.split('/').pop(), 'Lot ID', { min: 1 });
