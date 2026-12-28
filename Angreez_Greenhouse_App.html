@@ -3747,11 +3747,34 @@ function onChallanSearchInput(el) {
 }
 
 async function cancelChallan(id, no) {
-  const reason = prompt(`Cancel Challan ${no}?\nAll items & pieces will be restored back to stock with a ledger audit entry.\n\nEnter reason:`);
+  const ch = (state.challans || []).find((x) => x.id === id);
+  const isPastDate = ch && ch.challan_date && ch.challan_date < (state.meta?.today || '');
+  const hasInvoice = ch && !!(ch.invoice_ref && ch.invoice_ref.trim());
+  const warnings = [];
+  if (isPastDate) warnings.push(`⚠️ PAST-DATE CHALLAN (${fmtDate(ch.challan_date)})!`);
+  if (hasInvoice) warnings.push(`⚠️ SALES INVOICE LINKED (${ch.invoice_ref})!`);
+  const warnPrefix = warnings.length ? warnings.join('\n') + '\n\n' : '';
+
+  const reason = prompt(
+    `${warnPrefix}Cancel Challan ${no}?\n(Record will NOT be deleted — it is marked CANCELLED and stock/pieces are restored with an audit entry.)\n\nStep 1: Enter reason:`
+  );
   if (!reason || !reason.trim()) return;
+
+  if (isPastDate || hasInvoice) {
+    const confirmWord = prompt(
+      `${warnPrefix}DOUBLE CONFIRMATION REQUIRED!\nChallan: ${no} (${ch?.party_name || ''})\nReason: ${reason.trim()}\n\nVerify this dispatch really needs reversal. Type CANCEL in CAPITAL letters to proceed:`
+    );
+    if (confirmWord !== 'CANCEL') {
+      if (confirmWord !== null) toast('Cancelled safely. Type CANCEL in capitals to reverse a past-date/invoiced challan.');
+      return;
+    }
+  } else if (!confirm(`Confirm cancelling Challan ${no}?\nReason: ${reason.trim()}`)) {
+    return;
+  }
+
   try {
     await api(`/api/challans/${id}/cancel`, { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) });
-    toast(`Cancelled ${no}. Stock & pieces restored!`);
+    toast(`Cancelled ${no}. Record kept as CANCELLED & stock restored!`);
     await render();
   } catch (err) { toast(err.message, true); }
 }
